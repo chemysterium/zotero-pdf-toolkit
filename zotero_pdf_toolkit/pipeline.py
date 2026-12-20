@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import pymupdf
 
-from . import documents, ocr, render, searchable, summarize
+from . import article, documents, ocr, render, searchable, summarize
 from . import zotero_source as zotero
 from .miner import extract
 from .miner.metadata import front_matter, safe_stem
@@ -166,9 +166,10 @@ def write_markdown(path: Path, text: str, force: bool) -> bool:
 
 
 class Batch:
-    def __init__(self, args, stack: ExitStack):
+    def __init__(self, args, stack: ExitStack, client=None):
         self.args = args
         self.stack = stack
+        self.client = client
 
     @cached_property
     def model(self) -> tuple[ModelServer, str, int]:
@@ -202,6 +203,89 @@ class Batch:
         except (OSError, ValueError, ModelServerError) as exc:
             log(f"  OCR review error: {exc} Continuing this batch with Tesseract only.")
             return None
+
+    @cached_property
+    def cover_model(self):
+        return self.review if self.args.ocr_review else ocr.Review.from_args(self.args).resolved()
+
+    def read_cover(self, page):
+        config = self.cover_model
+        if config is None:
+            raise ModelServerError("The OCR review server is unavailable.")
+        scale = min(2, 1800 / max(page.rect.width, page.rect.height))
+        png = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=False).tobytes("png")
+        log(f"  Checking possible cover on page {page.number + 1} with {config.model}.")
+        with config.connect() as server:
+            return server.transcribe(png, config.model)
+
+    def metadata_item(self, document, emit):
+        if self.args.no_metadata_check or not document.item:
+            return None
+        if not zotero.is_pdf(document.item):
+            return document.item
+        if not document.note_parent:
+            emit("  Zotero metadata: standalone attachment, no parent to compare.")
+            return None
+        try:
+            return zotero.data(self.client.item(document.note_parent))
+        except Exception as exc:
+            emit(f"  Review required: cannot check the parent item's metadata. {exc}")
+            return None
+
+    def summary_input(self, text, emit):
+        if not self.args.exclude_references:
+            return text
+        filtered, removed = article.without_references(text)
+        if removed:
+            emit("  References: exclude from AI input only. Full text retained.")
+        else:
+            emit("  References: no clear bibliography found. Keep the complete text.")
+        return filtered
+
+    def preview(self, document, summary, emit):
+        """Inspect the existing text layer only. Do not run OCR or a model."""
+        path = document.path
+        if path.suffix.lower() != ".pdf":
+            if summary and self.args.exclude_references:
+                self.summary_input(self.extract(path)[0], emit)
+            return
+        with pymupdf.open(path) as pdf:
+            if not pdf.is_pdf or pdf.needs_pass:
+                raise extract.ExtractionError(f"Cannot read {path.name}. It may be password-protected.")
+            texts, needed = [], []
+            for number, page in enumerate(pdf, 1):
+                text = ocr.page_text(page)
+                texts.append(text)
+                if ocr.needs_ocr(page, text):
+                    needed.append(number)
+        count = len(texts)
+        pages = list(range(1, count + 1)) if self.args.ocr == "force" else needed
+        if self.args.ocr == "off":
+            emit("  OCR is off.")
+        elif pages:
+            emit(f"  OCR ({self.args.ocr_lang}): pages {', '.join(map(str, pages))} of {count}.")
+            if self.args.ocr_review:
+                review = ocr.Review.from_args(self.args)
+                emit(f"  OCR review after Tesseract: {review.provider}, "
+                     f"{review.model or 'single available model'} ({review.url}).")
+        else:
+            emit("  OCR is unnecessary.")
+        analysis = article.analyze(texts, self.args.cover_pages, self.metadata_item(document, emit))
+        analysis.report(emit)
+        if self.args.verify_covers:
+            emit("  Optional visual cover checks run during processing only.")
+        if needed:
+            if self.args.ocr == "off":
+                emit("  Review required: missing or damaged text with OCR disabled on pages "
+                     + ", ".join(map(str, needed)) + ".")
+            else:
+                emit("  Provisional analysis. Scanned or damaged pages will be checked after OCR.")
+        kept = [text for n, text in enumerate(texts, 1) if n not in analysis.excluded]
+        if summary and self.args.exclude_references:
+            self.summary_input("\n\n".join(kept), emit)
+        unknown = sum(text.count("\ufffd") for text in kept)
+        emit(f"  Quality preview: {count} original pages, {len(kept)} planned for export, "
+             f"{len(needed)} with missing or damaged text, {unknown} unrecognized characters.")
 
     def searchable_pdf(self, document: Document, inputs: set[Path], destinations: set[Path], report) -> bool:
         source = document.path
@@ -238,7 +322,7 @@ class Batch:
             report("  Skipped. Tesseract found no words.")
         return saved
 
-    def extract(self, path: Path) -> tuple[str, extract.Result | None]:
+    def extract(self, path: Path, item=None) -> tuple[str, extract.Result | None]:
         if path.suffix.lower() == ".docx":
             return documents.extract_docx(path), None
         if path.suffix.lower() == ".md":
@@ -253,13 +337,18 @@ class Batch:
                 ocr.repair_pdf(path, converted, pages, args.ocr_lang, self.review)
                 if ocr.page_count(converted) != count:
                     raise extract.ExtractionError("OCR changed the page count.")
+            with pymupdf.open(converted) as pdf:
+                opening = [ocr.page_text(pdf[n]) for n in range(min(article.LOOKAHEAD, len(pdf)))]
+                reread = (lambda n: self.read_cover(pdf[n])) if args.verify_covers else None
+                analysis = article.analyze(opening, args.cover_pages, item, reread)
+            analysis.report(log)
             result = extract.pdf_to_markdown(
                 converted, scripts=args.scripts, equation_mode=args.equations,
                 page_separators=args.page_separators, guess_glyphs=args.guess_glyphs,
-                keep_figure_text=args.keep_figure_text,
+                keep_figure_text=args.keep_figure_text, article=analysis,
             )
         if result.ocr_layer_pages:
-            log(f"  Text from the OCR layer on pages {', '.join(map(str, result.ocr_layer_pages))}.")
+            log(f"  OCR text on PDF page(s) {', '.join(map(str, result.ocr_layer_pages))}.")
         if result.textless_pages:
             log(f"  Warning: no text on pages {', '.join(map(str, result.textless_pages))}.")
         if result.text_fallback_pages:
@@ -267,24 +356,36 @@ class Batch:
         if result.unresolved_glyphs:
             log(f"  Warning: unrecognized characters ({result.unresolved_glyphs}).")
         if result.omitted_formulas:
-            log(f"  Warning: omitted equation regions ({result.omitted_formulas}).")
+            log(f"  Warning: {result.omitted_formulas} omitted equation regions on PDF page(s) "
+                f"{', '.join(map(str, result.omitted_formula_pages))}.")
+        if result.column_warnings:
+            log("  Review required: check the reading order of alternating columns on PDF page(s) "
+                + ", ".join(map(str, result.column_warnings)) + ".")
         if result.recovered_formulas:
             log(f"  Approximate equation transcriptions ({result.recovered_formulas}).")
+        log(f"  Extraction quality: original pages {result.pages}, excluded {len(analysis.excluded)}, "
+            f"exported {result.pages - len(analysis.excluded)}, OCR pages {len(result.ocr_layer_pages)}, "
+            f"tables detected {result.tables}, unrecognized characters {result.unresolved_glyphs}, "
+            f"approximate equations {result.recovered_formulas}, omitted equations {result.omitted_formulas}, "
+            f"possible column order issues {len(result.column_warnings)}.")
         return result.markdown, result
 
     def process(self, document: Document, outputs: dict[str, Path], note_client=None) -> None:
-        text, result = self.extract(document.path)
+        item = self.metadata_item(document, log)
+        text, result = self.extract(document.path, item) if item else self.extract(document.path)
         if not text.strip():
             raise ValueError("The document contains no text.")
         metadata = ""
         if result and not self.args.no_front_matter:
-            item = document.item or {"title": result.metadata.get("title") or document.path.stem}
+            source_item = item or document.item or {"title": result.metadata.get("title") or document.path.stem}
             metadata = front_matter(
-                item, document.path, result.pages, document.library_type, document.library_id,
+                source_item, document.path, result.pages, document.library_type, document.library_id,
+                page_info=result.page_info(),
             )
         if "markdown" in outputs:
             self.save(outputs["markdown"], metadata + text)
         if "summary" in outputs or note_client is not None:
+            text = self.summary_input(text, log)
             server, model, budget = self.model
             summary = summarize.summarize(
                 server, text, self.args.style, model,
@@ -295,7 +396,7 @@ class Batch:
                 self.save(outputs["summary"], metadata + render.to_markdown(summary))
             if note_client is not None:
                 parent = document.note_parent
-                item = document.item
+                item = item or document.item
                 if zotero.is_pdf(item):
                     item = zotero.data(note_client.item(parent))
                 title = item.get("title") or parent
@@ -381,7 +482,7 @@ def run(args, progress=None) -> int:
     planned_notes = set()
     processed = skipped = failed = 0
     with ExitStack() as stack:
-        batch = Batch(args, stack)
+        batch = Batch(args, stack, client)
         for index, (label, record) in enumerate(records, 1):
             if progress is not None:
                 progress(index - 1, total, label)
@@ -429,18 +530,7 @@ def run(args, progress=None) -> int:
                     skipped += 1
                     continue
                 if args.dry_run:
-                    count, pages = batch.ocr_plan(record.path)
-                    if pages:
-                        numbers = ", ".join(map(str, pages))
-                        report(f"  OCR ({args.ocr_lang}): pages {numbers} of {count}.")
-                        if args.ocr_review:
-                            review = ocr.Review.from_args(args)
-                            report(f"  OCR review after Tesseract: {review.provider}, "
-                                   f"{review.model or 'single available model'} ({review.url}).")
-                    elif count:
-                        report("  OCR is unnecessary.")
-                    elif record.path.suffix.lower() == ".pdf" and args.ocr == "off":
-                        report("  OCR is off.")
+                    batch.preview(record, "summary" in pending or write_note, report)
                     for kind, path in outputs.items():
                         if kind not in pending:
                             report(f"  Will skip existing file: {path}")

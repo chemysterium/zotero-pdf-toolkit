@@ -35,12 +35,15 @@ SUMMARY_TARGETS = {
     "Markdown file and Zotero note": "both",
 }
 OCR_MODES = {"Automatic": "auto", "All pages": "force", "Off": "off"}
+COVER_MODES = {"Skip clear publisher sheets": "auto", "Report and keep all pages": "report",
+               "Detection off": "off"}
 ZOTERO_LIBRARIES = {"Personal": "user", "Group": "group"}
 SUMMARY_STYLES = {"Research paper": "paper", "General document": "general"}
 PREFERENCE_OPTIONS = {
     "source": SOURCES, "action": ACTIONS, "summary_target": SUMMARY_TARGETS,
     "ocr_mode": OCR_MODES, "provider": DEFAULT_URLS, "style": SUMMARY_STYLES,
     "scripts": ("unicode", "html"), "ocr_provider": DEFAULT_URLS, "pdf_target": PDF_TARGETS,
+    "cover_mode": COVER_MODES,
 }
 # Migrate labels saved by the Czech interface. New preferences use stable IDs.
 LEGACY_CHOICES = {
@@ -52,7 +55,8 @@ LEGACY_CHOICES = {
 }
 PREFERENCE_FIELDS = (*PREFERENCE_OPTIONS, "source_text", "output", "recursive", "force",
                      "ocr_lang", "url", "model", "language", "web", "storage", "linked", "equations", "separators",
-                     "errors_only", "ocr_review", "ocr_url", "ocr_model")
+                     "errors_only", "ocr_review", "ocr_url", "ocr_model", "check_metadata",
+                     "verify_covers", "exclude_references", "review_only")
 
 
 class ToolkitWindow:
@@ -101,11 +105,16 @@ class ToolkitWindow:
         self.linked = tk.StringVar(value=setting("zotero", "zotero_linked_attachment_base_dir"))
         self.scripts = tk.StringVar(value="unicode")
         self.equations = tk.BooleanVar(value=True)
-        self.separators = tk.BooleanVar()
+        self.separators = tk.BooleanVar(value=True)
+        self.cover_mode = tk.StringVar(value=next(iter(COVER_MODES)))
+        self.verify_covers = tk.BooleanVar()
+        self.check_metadata = tk.BooleanVar(value=True)
+        self.exclude_references = tk.BooleanVar()
         self.status = tk.StringVar(value="Ready")
         self.progress_text = tk.StringVar(value="Batch progress: —")
         self.cpu_text = tk.StringVar(value="Local CPU: —")
         self.errors_only = tk.BooleanVar()
+        self.review_only = tk.BooleanVar()
         self.log_item = ""
         self.log_error_details = False
         self.job_has_errors = False
@@ -124,6 +133,7 @@ class ToolkitWindow:
         notebook = ttk.Notebook(layout)
         notebook.grid(row=0, column=0, sticky="ew")
         job = self.tab(notebook, "Processing")
+        self.cleanup_tab = cleanup = self.tab(notebook, "Article cleanup")
         review = self.tab(notebook, "OCR review")
         model = self.tab(notebook, "Summary model")
         zotero = self.tab(notebook, "Zotero")
@@ -182,8 +192,8 @@ class ToolkitWindow:
         ttk.Label(review, text="Tokens are shared with the Summary model tab and stored unencrypted.").grid(
             row=6, column=1, columnspan=2, sticky="w", padx=8, pady=4,
         )
-        ttk.Label(review, text="Only page images processed by Tesseract are sent for review.\n"
-                               "The test sends a sample image with a random number.").grid(
+        ttk.Label(review, text="OCR review sends page images to this server. Optional cover checks use it too.\n"
+                               "Test OCR sends a synthetic image with a random number.").grid(
             row=7, column=1, columnspan=2, sticky="w", padx=8, pady=4,
         )
 
@@ -227,12 +237,28 @@ class ToolkitWindow:
         self.entry(zotero, 5, "Zotero storage", self.storage, directory=True)
         self.entry(zotero, 6, "Linked attachments", self.linked, directory=True)
 
+        self.cover_box = self.choice(cleanup, 0, "Opening PDF pages", self.cover_mode, COVER_MODES)
+        ttk.Label(cleanup, text="Check up to three leading sheets. Uncertain pages stay in the text.\n"
+                  "These settings do not change the PDF.", wraplength=480).grid(
+            row=1, column=1, sticky="w", padx=8, pady=(0, 8))
+        self.cover_switch = ttk.Checkbutton(cleanup, text="Check uncertain covers with the OCR model",
+                                             variable=self.verify_covers)
+        self.cover_switch.grid(row=2, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(cleanup, text="Sends those page images to the OCR review server during Run only.",
+                  wraplength=480).grid(row=3, column=1, sticky="w", padx=8, pady=(0, 8))
+        self.metadata_switch = ttk.Checkbutton(cleanup, text="Compare PDF with Zotero title, authors and DOI",
+                                               variable=self.check_metadata)
+        self.metadata_switch.grid(row=4, column=1, sticky="w", padx=8, pady=4)
+        self.references_switch = ttk.Checkbutton(cleanup, text="Exclude references from AI summaries only",
+                                                 variable=self.exclude_references)
+        self.references_switch.grid(row=5, column=1, sticky="w", padx=8, pady=4)
+        self.page_switch = ttk.Checkbutton(cleanup, text="Mark original PDF page numbers in Markdown",
+                                           variable=self.separators)
+        self.page_switch.grid(row=6, column=1, sticky="w", padx=8, pady=4)
+
         self.choice(formatting, 0, "Superscripts and subscripts", self.scripts, ("unicode", "html"))
         ttk.Checkbutton(formatting, text="Include approximate equation transcriptions", variable=self.equations).grid(
             row=1, column=1, columnspan=2, sticky="w", padx=8, pady=4,
-        )
-        ttk.Checkbutton(formatting, text="Insert page separators", variable=self.separators).grid(
-            row=2, column=1, sticky="w", padx=8, pady=4,
         )
 
         controls = ttk.Frame(layout, padding=(0, 12, 0, 8))
@@ -257,9 +283,12 @@ class ToolkitWindow:
         ttk.Label(metrics, textvariable=self.cpu_text).pack(anchor="w")
         log_frame = ttk.LabelFrame(layout, text="Activity", padding=6)
         log_frame.grid(row=3, column=0, sticky="nsew")
-        ttk.Checkbutton(
-            log_frame, text="Errors only", variable=self.errors_only, command=self.apply_log_filter,
-        ).pack(anchor="w", pady=(0, 4))
+        filters = ttk.Frame(log_frame)
+        filters.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(filters, text="Errors only", variable=self.errors_only,
+                        command=lambda: self.apply_log_filter("errors")).pack(side="left")
+        ttk.Checkbutton(filters, text="Needs review", variable=self.review_only,
+                        command=lambda: self.apply_log_filter("review")).pack(side="left", padx=14)
         self.log_box = tk.Text(log_frame, height=8, wrap="word", state="disabled", padx=6, pady=6)
         scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_box.yview)
         self.log_box.configure(yscrollcommand=scroll.set)
@@ -271,6 +300,7 @@ class ToolkitWindow:
         self.url.trace_add("write", self.refresh_token_status)
         self.ocr_url.trace_add("write", self.refresh_token_status)
         self.ocr_mode.trace_add("write", self.ocr_mode_changed)
+        self.cover_mode.trace_add("write", self.ocr_mode_changed)
         self.ocr_mode_changed()
         self.poll_timer = root.after(100, self.poll)
         cpu_usage()
@@ -413,6 +443,19 @@ class ToolkitWindow:
             control.configure(state=state)
         self.validation_switch.configure(state="normal" if not self.busy and self.can_validate_ocr() else "disabled")
         self.notebook.tab(self.review_tab, state=state)
+        pdf = self.has_pdf_input() and not self.searchable()
+        summary = ACTIONS[self.action.get()] in ("summary", "both")
+        from_zotero = SOURCES[self.source.get()].startswith("--zotero")
+        self.notebook.tab(self.cleanup_tab, state="normal" if pdf or summary else "disabled")
+        self.cover_box.configure(state="readonly" if pdf else "disabled")
+        self.cover_switch.configure(state="normal" if self.can_verify_covers() else "disabled")
+        self.metadata_switch.configure(state="normal" if pdf and from_zotero else "disabled")
+        self.references_switch.configure(state="normal" if summary else "disabled")
+        self.page_switch.configure(state="normal" if pdf and ACTIONS[self.action.get()] != "summary" else "disabled")
+
+    def can_verify_covers(self):
+        return (not self.searchable() and self.effective_ocr() != "off"
+                and COVER_MODES[self.cover_mode.get()] != "off")
 
     def can_validate_ocr(self):
         return self.has_pdf_input() and self.effective_ocr() != "off"
@@ -452,7 +495,7 @@ class ToolkitWindow:
                 options = PREFERENCE_OPTIONS[name]
                 if name in LEGACY_CHOICES and value in LEGACY_CHOICES[name]:
                     value = list(options)[LEGACY_CHOICES[name].index(value)]
-                elif name in LEGACY_CHOICES or name == "pdf_target":
+                elif name in LEGACY_CHOICES or name in ("pdf_target", "cover_mode"):
                     value = next((label for label, key in options.items() if key == value), value)
                 if value not in options:
                     continue
@@ -467,7 +510,7 @@ class ToolkitWindow:
 
     def remember_preferences(self):
         values = {name: getattr(self, name).get() for name in PREFERENCE_FIELDS}
-        for name in (*LEGACY_CHOICES, "pdf_target"):
+        for name in (*LEGACY_CHOICES, "pdf_target", "cover_mode"):
             values[name] = PREFERENCE_OPTIONS[name][values[name]]
         values["files"] = list(self.files)
         for name in ("url", "ocr_url"):
@@ -644,12 +687,20 @@ class ToolkitWindow:
             lines += [
                 f"Subscripts and superscripts: {self.scripts.get()}",
                 f"Approximate equations: {'yes' if self.equations.get() else 'no'}",
-                f"Page separators: {'yes' if self.separators.get() else 'no'}",
             ]
-        if self.reviews_ocr():
+            if self.has_pdf_input():
+                lines.append(f"Opening PDF pages: {self.cover_mode.get()}")
+                lines.append("Check uncertain covers with model: " +
+                             ("yes" if self.verify_covers.get() and self.can_verify_covers() else "no"))
+                if from_zotero:
+                    lines.append(f"Check Zotero metadata: {'yes' if self.check_metadata.get() else 'no'}")
+                if ACTIONS[self.action.get()] != "summary":
+                    lines.append(f"Original page markers: {'yes' if self.separators.get() else 'no'}")
+        if self.reviews_ocr() or (self.verify_covers.get() and self.can_verify_covers()):
             provider = self.ocr_provider.get()
             name = self.ocr_model.get().strip() or ocr_model_name(provider) or "single available model"
-            lines.append(f"OCR review after Tesseract: {provider}, {name}")
+            role = "OCR review after Tesseract" if self.reviews_ocr() else "Cover checks only"
+            lines.append(f"{role}: {provider}, {name}")
             try:
                 url = self.ocr_url.get().strip() or ocr_server_url(provider)
                 lines.append(f"OCR server URL: {normalize_server_url(url)}")
@@ -678,6 +729,7 @@ class ToolkitWindow:
                 f"Model: {self.model.get().strip() or model_name(provider) or 'automatic if only one model is available'}",
                 f"Summary language: {self.language.get().strip() or 'auto'}",
                 f"Summary style: {self.style.get()}",
+                f"Exclude references from AI input: {'yes' if self.exclude_references.get() else 'no'}",
             ]
             try:
                 url = self.url.get().strip() or server_url(provider)
@@ -686,7 +738,7 @@ class ToolkitWindow:
             except (OSError, ValueError):
                 lines.append("Invalid model server URL or credentials.")
         self.append("\n".join(lines) + "\n")
-        if self.errors_only.get():
+        if self.errors_only.get() or self.review_only.get():
             messagebox.showinfo(lines[1], "\n".join(lines[2:]), parent=self.root)
 
     def choose_collection(self, lines):
@@ -744,10 +796,18 @@ class ToolkitWindow:
             args.append("--in-place")
         if not self.searchable():
             args += ["--scripts", self.scripts.get(), "--equations", "text" if self.equations.get() else "warn"]
-            if self.separators.get():
+            if self.has_pdf_input():
+                args += ["--cover-pages", COVER_MODES[self.cover_mode.get()]]
+            if self.separators.get() and self.has_pdf_input() and action != "summary":
                 args.append("--page-separators")
+            if source.startswith("--zotero") and not self.check_metadata.get():
+                args.append("--no-metadata-check")
+            if self.verify_covers.get() and self.can_verify_covers():
+                args.append("--verify-covers")
         if self.reviews_ocr():
-            args += ["--ocr-review", *self.review_args()]
+            args.append("--ocr-review")
+        if self.reviews_ocr() or "--verify-covers" in args:
+            args += self.review_args()
         if self.recursive.get() and source in ("--directory", "--zotero-collection"):
             args.append("--recursive")
         if self.writes_files() and not self.searchable() and self.force.get():
@@ -765,6 +825,8 @@ class ToolkitWindow:
                 if value.strip():
                     args += [flag, value.strip()]
         if action in ("summary", "both"):
+            if self.exclude_references.get():
+                args.append("--exclude-references")
             if self.writes_notes():
                 args += ["--summary-target", SUMMARY_TARGETS[self.summary_target.get()]]
             args += self.model_args()
@@ -778,21 +840,32 @@ class ToolkitWindow:
                 args.append("--validate-ocr")
         self.start(args, "preview" if dry_run else "run")
 
-    def apply_log_filter(self):
-        filtered = self.errors_only.get()
+    def apply_log_filter(self, changed=None):
+        if changed == "errors":
+            self.review_only.set(False)
+        elif changed == "review":
+            self.errors_only.set(False)
+        filtered = self.errors_only.get() or self.review_only.get()
         self.log_box.tag_configure("ordinary", elide=filtered)
         self.log_box.tag_configure("error-context", elide=not filtered)
+        self.log_box.tag_configure("review-context", elide=not self.review_only.get())
+        self.log_box.tag_configure("review", elide=self.errors_only.get())
 
-    def append(self, text, *, error=False, context=""):
+    def append(self, text, *, error=False, review=False, context=""):
         self.log_box.configure(state="normal")
         if error and context:
             self.log_box.insert("end", context + "\n", ("error-context",))
-        self.log_box.insert("end", text, () if error else ("ordinary",))
+        if review and context:
+            self.log_box.insert("end", context + "\n", ("review-context",))
+        self.log_box.insert("end", text, () if error else ("review",) if review else ("ordinary",))
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
     def append_job_line(self, line):
         stripped = line.lstrip()
+        if stripped.startswith(("Review required:", "Warning:")):
+            self.append(line, review=True, context=self.log_item)
+            return
         if stripped.startswith("OCR review error"):
             self.append(line, error=True, context=self.log_item)
             return

@@ -83,8 +83,13 @@ def page_count(path: Path) -> int:
         return len(pdf)
 
 
-def needs_ocr(page) -> bool:
-    text = page.get_text(flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_USE_CID_FOR_UNKNOWN_UNICODE)
+def page_text(page) -> str:
+    return page.get_text(flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_USE_CID_FOR_UNKNOWN_UNICODE)
+
+
+def needs_ocr(page, text=None) -> bool:
+    if text is None:
+        text = page_text(page)
     chars = [char for char in text if not char.isspace()]
     bad = sum(
         char == "\ufffd" or unicodedata.category(char) in {"Cc", "Co"}

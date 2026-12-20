@@ -42,6 +42,16 @@ def parser() -> argparse.ArgumentParser:
     output.add_argument("--scripts", choices=("unicode", "html"), default="unicode")
     output.add_argument("--equations", choices=("warn", "text"), default="text")
 
+    cleanup = tool.add_argument_group("Article cleanup")
+    cleanup.add_argument("--cover-pages", choices=("auto", "report", "off"), default="auto",
+                         help="Skip clear publisher sheets, report and keep them, or leave detection off.")
+    cleanup.add_argument("--verify-covers", action="store_true",
+                         help="Send uncertain opening pages to the OCR model during processing only.")
+    cleanup.add_argument("--no-metadata-check", action="store_true",
+                         help="Skip the local comparison with Zotero title, authors and DOI.")
+    cleanup.add_argument("--exclude-references", action="store_true",
+                         help="Omit recognized bibliographies from AI input only.")
+
     zotero = tool.add_argument_group("Zotero")
     zotero.add_argument("--zotero-web", action="store_true", help="Use the Zotero Web API for metadata.")
     zotero.add_argument("--storage-dir", type=Path, help="Zotero storage folder.")
@@ -90,6 +100,10 @@ def main(argv: list[str] | None = None) -> int:
         tool.error("Use --dry-run with a document source.")
     if args.validate_ocr and (not args.dry_run or args.ocr == "off"):
         tool.error("--validate-ocr requires --dry-run with OCR enabled.")
+    if args.verify_covers and (args.cover_pages == "off" or args.action == "searchable" or args.ocr == "off"):
+        tool.error("--verify-covers requires cover detection, OCR and a Markdown or summary output.")
+    if args.exclude_references and args.action not in ("summary", "both"):
+        tool.error("--exclude-references requires a summary output.")
     if args.summary_target != "markdown" and not (
         args.action in ("summary", "both")
         and (args.zotero_item or args.zotero_collection or args.zotero_all)

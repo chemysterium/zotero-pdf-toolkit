@@ -18,6 +18,7 @@ from pathlib import Path
 from . import equations
 from . import pdf_hints
 from . import sciformat
+from ..article import Analysis
 
 # A page whose Markdown is shorter than this, while its text layer is not,
 # lost its text in conversion.
@@ -49,6 +50,19 @@ class Result:
     omitted_formula_pages: list[int] = field(default_factory=list)
     recovered_formulas: int = 0
     text_fallback_pages: list[int] = field(default_factory=list)
+    article: Analysis = field(default_factory=Analysis)
+    tables: int = 0
+    column_warnings: list[int] = field(default_factory=list)
+
+    def page_info(self) -> dict:
+        return {
+            "original_pages": self.pages,
+            "exported_pages": self.pages - len(self.article.excluded),
+            "excluded_pages": self.article.excluded,
+            "article_start_page": self.article.article_start,
+            "ocr_pages": self.ocr_layer_pages,
+            "zotero_metadata_check": self.article.status,
+        }
 
 
 def pdf_to_markdown(
@@ -58,6 +72,7 @@ def pdf_to_markdown(
     page_separators: bool = False,
     guess_glyphs: bool = False,
     equation_mode: str = "warn",
+    article: Analysis | None = None,
 ) -> Result:
     import pymupdf
     import pymupdf4llm
@@ -76,23 +91,32 @@ def pdf_to_markdown(
     with doc:
         if doc.needs_pass:
             raise ExtractionError(f"{path.name} is password-protected.")
-        hints = pdf_hints.collect_hints(doc)
+        article = article or Analysis()
+        selected = [n for n in range(doc.page_count) if n + 1 not in article.excluded]
+        if not selected:
+            raise ExtractionError("No pages left to export.")
+        hints = pdf_hints.collect_hints(doc, selected)
         chunks = pymupdf4llm.to_markdown(
             doc,
+            pages=selected,
             page_chunks=True,
             header=False,  # drop running page headers/footers
             footer=False,
             use_ocr=False,
             show_progress=False,
         )
+        if len(chunks) != len(selected):
+            raise ExtractionError("Unexpected number of PDF pages returned by the Markdown converter.")
         metadata = dict(doc.metadata or {})
         page_count = doc.page_count
         # Restore text-bearing pages when layout conversion returns almost
         # nothing. This includes invisible OCR layers and some visible text.
         plain_fallback = {}
         invisible_pages = set()
+        column_warnings = []
         has_text = False
-        for number, chunk in _numbered(chunks):
+        # Map by the requested page order. Never renumber after dropping a cover.
+        for number, chunk in zip(selected, chunks):
             page = doc[number]
             raw = page.get_text().strip()
             if not raw:
@@ -104,11 +128,13 @@ def pdf_to_markdown(
                 plain_fallback[number] = _plain_page_text(page)
             elif not converted or (len(converted) < MIN_PAGE_MD_CHARS <= len(raw)):
                 plain_fallback[number] = _plain_page_text(page)
+            elif _interleaved_columns(chunk.get("page_boxes", []), page.rect.width):
+                column_warnings.append(number + 1)
         excerpts = {}
         omitted_formulas = recovered_formulas = 0
         omitted_formula_pages = []
         prepared_chunks = []
-        for number, chunk in _numbered(chunks):
+        for number, chunk in zip(selected, chunks):
             if number in plain_fallback:
                 prepared_chunks.append(chunk)
                 continue  # The whole page's text has already been restored.
@@ -128,7 +154,7 @@ def pdf_to_markdown(
     residual = hints.residual_map() if guess_glyphs else {}
     pages_md = []
     applied = 0
-    for number, chunk in _numbered(chunks):
+    for number, chunk in zip(selected, chunks):
         text = plain_fallback.get(number) or chunk.get("text") or ""
         text, glyphs = pdf_hints.apply_edits(text, hints.glyph_edits.get(number, []), in_tags=True)
         text, placed = pdf_hints.apply_edits(text, hints.edits.get(number, []))
@@ -164,6 +190,9 @@ def pdf_to_markdown(
         edits_found=sum(len(e) for e in hints.edits.values())
         + sum(len(e) for e in hints.glyph_edits.values()),
         metadata=metadata,
+        article=article,
+        tables=sum(box.get("class") == "table" for chunk in chunks for box in chunk.get("page_boxes", [])),
+        column_warnings=column_warnings,
         textless_pages=hints.textless_pages,
         ocr_layer_pages=sorted(n + 1 for n in invisible_pages),
         text_fallback_pages=sorted(n + 1 for n in plain_fallback if n not in invisible_pages),
@@ -174,10 +203,25 @@ def pdf_to_markdown(
     )
 
 
-def _numbered(chunks: list[dict]):
-    """(0-based page number, chunk) for pymupdf4llm's page chunks."""
-    for index, chunk in enumerate(chunks):
-        yield chunk.get("metadata", {}).get("page_number", index + 1) - 1, chunk
+def _interleaved_columns(boxes, width):
+    """Flag alternating wide left/right paragraphs in the converter's reading order."""
+    previous, switches = None, 0
+    for box in boxes:
+        if box.get("class") != "text" or not box.get("bbox"):
+            continue
+        left, top, right, bottom = box["bbox"]
+        if right - left < width * 0.24 or bottom - top < 18:
+            continue
+        side = "left" if right <= width * 0.52 else "right" if left >= width * 0.48 else None
+        if side is None:
+            previous, switches = None, 0
+        else:
+            if previous and side != previous:
+                switches += 1
+                if switches >= 3:
+                    return True
+            previous = side
+    return False
 
 
 def _is_invisible_text_layer(page) -> bool:

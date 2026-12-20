@@ -24,6 +24,28 @@ bash ./Launch.sh
 
 On the **Processing** tab, choose files, a folder, a Zotero item or collection, or the entire Zotero library. **Include subfolders** also includes nested collections. Select an output, then use **Show settings** and **Dry run** to review the plan before selecting **Run**.
 
+## Article cleanup
+
+These settings affect extracted text and summaries. They leave the source PDF and the **Searchable PDF** workflow unchanged.
+
+| Opening PDF pages | Effect |
+| --- | --- |
+| **Skip clear publisher sheets** (default) | Omit up to three consecutive publisher sheets at the beginning of a PDF from Markdown and AI input. |
+| **Report and keep all pages** | Show likely publisher sheets and keep them in the text. Useful when checking a new collection. |
+| **Detection off** | Skip the publisher check. |
+
+The toolkit looks for several clues, including download notices, citation instructions, licensing text and repeated titles or DOIs. It also looks for an article opening on the next page. A download stamp alone is insufficient. Ambiguous pages stay in the document. The checks look for corrections, retractions, supplementary material and scientific content to avoid losing these pages. Unusual layouts and OCR errors can still lead to mistakes.
+
+**Dry run** uses the current PDF text layer. The preview is provisional for scans. **Run** checks the text again after OCR. **Check uncertain covers with the OCR model** is off by default. When enabled, it sends only the uncertain candidate pages for this check to the configured OCR review server during processing, even if ordinary OCR review is off. A second reading must provide additional evidence. A failed check keeps the uncertain page.
+
+**Compare PDF with Zotero title, authors and DOI** is enabled by default for Zotero inputs. For an attachment, the toolkit uses the parent item when available. It compares identifiers and title words against the opening text and reports author names found. These checks are advisory. A possible mismatch does not change metadata or block an export or a Zotero note. Inspect **Needs review** in a dry run before processing a new library.
+
+**Exclude references from AI summaries only** is optional for PDF, DOCX and Markdown inputs. The toolkit looks for a bibliography heading followed by citations and preserves recognized later sections such as appendices. The full Markdown export always keeps the references.
+
+**Mark original PDF page numbers in Markdown** adds markers such as `<!-- page 3 -->`. The YAML header keeps `pages` as the original count. It also records `original_pages`, `exported_pages`, `excluded_pages`, `ocr_pages` (retained pages read from an OCR layer), `article_start_page` when identified, and `zotero_metadata_check` when applicable. Numbers refer to the PDF file, starting at 1, regardless of printed page labels.
+
+After conversion the activity log reports page counts, detected tables, unrecognized characters, approximate and omitted equations and possible reading-order problems. **Needs review** shows warnings and errors with document names. Alternating column blocks are a cue for manual inspection. These counts describe the extraction and cannot establish scientific accuracy.
+
 ## Add a text layer to scanned PDFs
 
 Choose **Searchable PDF (add text layer only)**. This mode uses only PDF files. It skips pages that already have text, including an existing invisible OCR layer or a short page number. Mixed documents keep their digital pages. No Markdown, summary or Zotero note is produced.
@@ -86,6 +108,10 @@ python -m zotero_pdf_toolkit --files scan.pdf --action searchable --in-place --o
 python -m zotero_pdf_toolkit --test-ocr-model --ocr-provider unsloth
 python -m zotero_pdf_toolkit --directory papers --recursive -o markdown --ocr-lang ces+eng
 python -m zotero_pdf_toolkit --directory papers --recursive --action both --dry-run
+python -m zotero_pdf_toolkit --directory papers --cover-pages report --dry-run
+python -m zotero_pdf_toolkit --files paper.pdf --action both --cover-pages auto --page-separators --exclude-references
+python -m zotero_pdf_toolkit --files paper.pdf --verify-covers --ocr-provider unsloth
+python -m zotero_pdf_toolkit --zotero-item ABCD1234 --cover-pages off --no-metadata-check
 python -m zotero_pdf_toolkit --zotero-collection "My collection" --recursive
 python -m zotero_pdf_toolkit --zotero-item ABCD1234 --action summary --summary-target zotero
 python -m zotero_pdf_toolkit --files paper.pdf report.docx notes.md --action summary --provider ollama --language en

@@ -42,7 +42,8 @@ def zotero_select_link(item: dict, library_type: str, library_id: str) -> str | 
     return f"zotero://select/{library}/items/{item['key']}"
 
 
-def front_matter(item: dict, pdf: Path, pages: int, library_type: str = "user", library_id: str = "") -> str:
+def front_matter(item: dict, pdf: Path, pages: int, library_type: str = "user", library_id: str = "",
+                 *, page_info: dict | None = None) -> str:
     """YAML front matter with the item's bibliographic data.
 
     Values are written as JSON strings, which YAML reads as double-quoted
@@ -64,13 +65,14 @@ def front_matter(item: dict, pdf: Path, pages: int, library_type: str = "user", 
         "zotero_link": zotero_select_link(item, library_type, library_id),
         "source_pdf": pdf.name,
         "pages": pages,
+        **(page_info or {}),
         "extracted": dt.date.today().isoformat(),
     }
     lines = ["---"]
     for name, value in fields.items():
-        if value in (None, "", []):
+        if value is None or value == "" or (name == "authors" and not value):
             continue
-        if isinstance(value, list):
+        if isinstance(value, list) and name == "authors":
             lines.append(f"{name}:")
             lines += [f"  - {json.dumps(v, ensure_ascii=False)}" for v in value]
         elif isinstance(value, int):
