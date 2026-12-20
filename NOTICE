@@ -1,0 +1,22 @@
+Zotero PDF Toolkit
+
+Adapted from Apache-2.0 projects by chemysterium:
+
+- zotero-pdf-miner, revision c70eda0
+  https://github.com/chemysterium/zotero-pdf-miner
+  Scientific extraction modules in zotero_pdf_toolkit/miner were namespaced.
+  Short texts and invisible OCR text are now preserved. Bibliographic
+  metadata and source selection were adapted for the shared pipeline.
+- sum-ocr-mark, working copy based on revision 0ab293f
+  https://github.com/chemysterium/sum-ocr-mark
+  DOCX extraction, prompts, summary rendering and map-reduce were adapted.
+  The client combines its LM Studio and Unsloth adapters with native Ollama.
+  Per-page OCR now runs OCRmyPDF/Tesseract before Markdown extraction.
+- zotero-ollama-summarizer, zotero_ollama_summarize.py blob 89a97d68ab76c7ca46e1a7bf69f60ac049ff18e2
+  https://github.com/chemysterium/zotero-ollama-summarizer
+  Native Ollama chat, including the think=false parameter, was adapted.
+  The child-note payload and AI Summary note detection were also adapted.
+  The summary prompts and rendering already share ancestry through sum-ocr-mark
+  and doc-ollama-summarizer (https://github.com/chemysterium/doc-ollama-summarizer).
+
+See LICENSE for the Apache License, Version 2.0.
