@@ -131,4 +131,6 @@ Before sharing code, check `git status --short` and `git diff --cached`. [Git ig
 
 ## Credits and license
 
+[chemysterium](https://github.com/chemysterium) and [OpenAI Codex](https://github.com/codex), an AI coding agent, co-authored Zotero PDF Toolkit.
+
 [NOTICE](NOTICE) describes the contributions from Zotero PDF Miner, sum-ocr-mark and Zotero Ollama Summarizer. The toolkit is distributed under the [Apache License 2.0](LICENSE).
