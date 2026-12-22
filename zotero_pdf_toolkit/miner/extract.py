@@ -15,14 +15,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import equations
-from . import pdf_hints
-from . import sciformat
+from . import equations, pdf_hints, quality, sciformat
+from .plain_text import plain_page_text as _plain_page_text
+from .uncertainty import restore_uncertainty
 from ..article import Analysis
-
-# A page whose Markdown is shorter than this, while its text layer is not,
-# lost its text in conversion.
-MIN_PAGE_MD_CHARS = 80
 
 # Leftovers from unmapped font encodings must be visible, not invisible
 # control codes or private-use characters with an undefined meaning.
@@ -34,6 +30,26 @@ _UNKNOWN_GLYPH = re.compile(
 
 class ExtractionError(Exception):
     """The PDF could not be turned into useful text."""
+
+
+@dataclass(frozen=True)
+class OcrSource:
+    """Evidence from a page before this run replaced its text layer."""
+    reference: str
+    invisible: bool
+    reliable: bool = False
+
+
+def original_layer(page, text: str, reliable: bool) -> OcrSource:
+    """Keep local evidence for the comparison with the new OCR layer."""
+    invisible = bool(text) and _is_invisible_text_layer(page)
+    if not reliable or invisible or not text:
+        return OcrSource(text, invisible)
+    number = page.number
+    hints = pdf_hints.collect_hints(page.parent, [number])
+    text, _ = pdf_hints.apply_edits(text, hints.glyph_edits[number], in_tags=True)
+    text, _ = pdf_hints.apply_edits(text, hints.edits[number])
+    return OcrSource(sciformat.convert_scripts(text), invisible, reliable=True)
 
 
 @dataclass
@@ -53,6 +69,13 @@ class Result:
     article: Analysis = field(default_factory=Analysis)
     tables: int = 0
     column_warnings: list[int] = field(default_factory=list)
+    existing_ocr_pages: list[int] = field(default_factory=list)
+    ocr_processed_pages: list[int] = field(default_factory=list)
+    fallback_reasons: dict[int, str] = field(default_factory=dict)
+    table_regions: int = 0
+    table_repairs: int = 0
+    symbol_repairs: int = 0
+    symbol_warnings: list[int] = field(default_factory=list)
 
     def page_info(self) -> dict:
         return {
@@ -61,6 +84,15 @@ class Result:
             "excluded_pages": self.article.excluded,
             "article_start_page": self.article.article_start,
             "ocr_pages": self.ocr_layer_pages,
+            "existing_ocr_pages": self.existing_ocr_pages,
+            "ocr_processed_pages": self.ocr_processed_pages,
+            "text_fallback_pages": self.text_fallback_pages,
+            "text_fallback_reasons": self.fallback_reasons,
+            "table_regions": self.table_regions,
+            "markdown_tables": self.tables,
+            "tables_repaired": self.table_repairs,
+            "symbols_repaired": self.symbol_repairs,
+            "symbol_review_pages": self.symbol_warnings,
             "zotero_metadata_check": self.article.status,
         }
 
@@ -73,6 +105,7 @@ def pdf_to_markdown(
     guess_glyphs: bool = False,
     equation_mode: str = "warn",
     article: Analysis | None = None,
+    ocr_sources: dict[int, OcrSource] | None = None,
 ) -> Result:
     import pymupdf
     import pymupdf4llm
@@ -109,76 +142,96 @@ def pdf_to_markdown(
             raise ExtractionError("Unexpected number of PDF pages returned by the Markdown converter.")
         metadata = dict(doc.metadata or {})
         page_count = doc.page_count
-        # Restore text-bearing pages when layout conversion returns almost
-        # nothing. This includes invisible OCR layers and some visible text.
-        plain_fallback = {}
-        invisible_pages = set()
+        processed = ocr_sources or {}
+        existing_pages = []
+        invisible_pages = []
+        fallback_reasons = {}
         column_warnings = []
-        has_text = False
-        # Map by the requested page order. Never renumber after dropping a cover.
-        for number, chunk in zip(selected, chunks):
-            page = doc[number]
-            raw = page.get_text().strip()
-            if not raw:
-                continue
-            has_text = True
-            converted = (chunk.get("text") or "").strip()
-            if _is_invisible_text_layer(page):
-                invisible_pages.add(number)
-                plain_fallback[number] = _plain_page_text(page)
-            elif not converted or (len(converted) < MIN_PAGE_MD_CHARS <= len(raw)):
-                plain_fallback[number] = _plain_page_text(page)
-            elif _interleaved_columns(chunk.get("page_boxes", []), page.rect.width):
-                column_warnings.append(number + 1)
-        excerpts = {}
+        symbol_warnings = []
+        symbol_repairs = table_regions = table_repairs = 0
         omitted_formulas = recovered_formulas = 0
         omitted_formula_pages = []
-        prepared_chunks = []
-        for number, chunk in zip(selected, chunks):
-            if number in plain_fallback:
-                prepared_chunks.append(chunk)
-                continue  # The whole page's text has already been restored.
-            recovery = equations.recover_formulas(
-                doc[number], chunk, hints.raw_symbol_fonts, equation_mode
+        has_text = False
+        pages_md = []
+        applied = 0
+        residual = hints.residual_map() if guess_glyphs else {}
+
+        for index, chunk in zip(selected, chunks):
+            number = index + 1
+            page = doc[index]
+            raw = page.get_text().strip()
+            has_text |= bool(raw)
+            invisible = bool(raw) and _is_invisible_text_layer(page)
+            source = processed.get(number)
+            if invisible:
+                invisible_pages.append(number)
+            had_invisible_text = source.invisible if source else invisible
+            if had_invisible_text:
+                existing_pages.append(number)
+
+            boxes = chunk.get("page_boxes", [])
+            regions = [b for b in boxes if b.get("class") == "table"]
+            table_regions += len(regions)
+            recovery = equations.recover_formulas(page, chunk, hints.raw_symbol_fonts, equation_mode)
+            text, repairs = quality.repair_tables(page, chunk, recovery.text)
+            # When no table coordinates are available we can still check
+            # reading order against a single sequence of table cells.
+            check_order = bool(regions) and not any(b.get("bbox") and b.get("pos") for b in regions)
+            # Some scans are classified as one large figure. Assess what
+            # would actually remain after removing figure captions.
+            candidate = sciformat.without_figure_text(text) if invisible and not keep_figure_text else text
+            for token, excerpt in recovery.excerpts.items():
+                candidate = candidate.replace(token, excerpt)
+            reason = quality.fallback_reason(raw, candidate, check_order=check_order) if raw else ""
+            if reason:
+                text = _plain_page_text(page, boxes) or raw
+                fallback_reasons[number] = reason
+            else:
+                table_repairs += repairs
+                recovered_formulas += recovery.recovered
+                omitted_formulas += recovery.omitted
+                if recovery.omitted:
+                    omitted_formula_pages.append(number)
+                if _interleaved_columns(boxes, page.rect.width):
+                    column_warnings.append(number)
+
+            text, glyphs = pdf_hints.apply_edits(text, hints.glyph_edits.get(index, []), in_tags=True)
+            text, placed = pdf_hints.apply_edits(text, hints.edits.get(index, []))
+            applied += glyphs + placed
+            for ch, decoded in residual.items():
+                text = text.replace(ch, decoded)
+            review = False
+            reference = source.reference if source and source.reliable else ""
+            if invisible:
+                text, restored, review = restore_uncertainty(page, text, reference)
+                symbol_repairs += restored
+            if reference:
+                text, restored = quality.restore_notation(reference, text)
+                symbol_repairs += restored
+            text = _UNKNOWN_GLYPH.sub("\ufffd", text)
+            text = sciformat.postprocess(
+                text, accent_words=hints.accent_words,
+                extra_accents={"�" if ord(ch) < 32 else ch for ch in hints.accent_chars},
+                scripts=scripts, keep_figure_text=keep_figure_text,
+                fffd_guess=hints.fffd_guess(), guess_glyphs=guess_glyphs,
             )
-            prepared_chunks.append(chunk | {"text": recovery.text})
-            excerpts.update(recovery.excerpts)
-            recovered_formulas += recovery.recovered
-            omitted_formulas += recovery.omitted
-            if recovery.omitted:
-                omitted_formula_pages.append(number + 1)
-        chunks = prepared_chunks
+            if not reason:
+                for token, excerpt in recovery.excerpts.items():
+                    text = text.replace(token, excerpt)
+            expected = quality.symbols(raw)
+            expected |= quality.symbols(" ".join(e.replacement for e in hints.edits.get(index, ())))
+            if source:
+                expected |= quality.symbols(source.reference)
+            if review or expected - quality.symbols(text):
+                symbol_warnings.append(number)
+            if page_separators:
+                text = f"<!-- page {number} -->\n\n{text}"
+            pages_md.append(text.strip())
 
-    # A decoded math-font character may also occur literally in body text
-    # (e.g. a real quarter fraction). Unanchored replacements are guesses.
-    residual = hints.residual_map() if guess_glyphs else {}
-    pages_md = []
-    applied = 0
-    for number, chunk in zip(selected, chunks):
-        text = plain_fallback.get(number) or chunk.get("text") or ""
-        text, glyphs = pdf_hints.apply_edits(text, hints.glyph_edits.get(number, []), in_tags=True)
-        text, placed = pdf_hints.apply_edits(text, hints.edits.get(number, []))
-        applied += glyphs + placed
-        for ch, decoded in residual.items():
-            text = text.replace(ch, decoded)
-        text = _UNKNOWN_GLYPH.sub("\ufffd", text)
-        if page_separators:
-            text = f"<!-- page {number + 1} -->\n\n{text}"
-        pages_md.append(text)
-
-    body = sciformat.postprocess(
-        "\n\n".join(pages_md),
-        accent_words=hints.accent_words,
-        # Control codes reach the Markdown as U+FFFD.
-        extra_accents={"�" if ord(ch) < 32 else ch for ch in hints.accent_chars},
-        scripts=scripts,
-        keep_figure_text=keep_figure_text,
-        fffd_guess=hints.fffd_guess(),
-        guess_glyphs=guess_glyphs,
-    )
-    for token, excerpt in excerpts.items():
-        body = body.replace(token, excerpt)
-    body = _UNKNOWN_GLYPH.sub("\ufffd", body)
+    body = "\n\n".join(pages_md).strip()
+    if len(pages_md) > 1:
+        body = sciformat.restore_hyphens(body)
+    body = _UNKNOWN_GLYPH.sub("\ufffd", body) + "\n"
     if not has_text or not body.strip():
         raise ExtractionError(
             f"Could not extract text from {path.name}."
@@ -191,11 +244,18 @@ def pdf_to_markdown(
         + sum(len(e) for e in hints.glyph_edits.values()),
         metadata=metadata,
         article=article,
-        tables=sum(box.get("class") == "table" for chunk in chunks for box in chunk.get("page_boxes", [])),
+        table_regions=table_regions,
+        table_repairs=table_repairs,
+        tables=quality.table_count(body),
         column_warnings=column_warnings,
         textless_pages=hints.textless_pages,
-        ocr_layer_pages=sorted(n + 1 for n in invisible_pages),
-        text_fallback_pages=sorted(n + 1 for n in plain_fallback if n not in invisible_pages),
+        ocr_layer_pages=invisible_pages,
+        existing_ocr_pages=existing_pages,
+        ocr_processed_pages=sorted(processed),
+        text_fallback_pages=list(fallback_reasons),
+        fallback_reasons=fallback_reasons,
+        symbol_repairs=symbol_repairs,
+        symbol_warnings=symbol_warnings,
         unresolved_glyphs=body.count("\ufffd"),
         omitted_formulas=omitted_formulas,
         omitted_formula_pages=omitted_formula_pages,
@@ -232,22 +292,3 @@ def _is_invisible_text_layer(page) -> bool:
     """
     spans = [span for span in page.get_texttrace() if span.get("chars")]
     return bool(spans) and all(span.get("type") == 3 for span in spans)
-
-
-def _plain_page_text(page) -> str:
-    """A page's text as paragraphs, straight from its text layer.
-
-    Used when layout extraction loses nearly all text, including invisible
-    OCR layers. Each text block becomes a paragraph with line breaks (and
-    the hyphens that split words across them) joined up. Visible-text pages
-    can lose important formatting; callers report those separately.
-    """
-    paragraphs = []
-    for block in page.get_text("blocks", sort=True):
-        if block[6] != 0:  # image block
-            continue
-        text = re.sub(r"(?<=[a-z])-\n(?=[a-z])", "", block[4].strip())
-        text = re.sub(r"\s*\n\s*", " ", text)
-        if text:
-            paragraphs.append(text)
-    return "\n\n".join(paragraphs)

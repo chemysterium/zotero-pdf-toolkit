@@ -299,18 +299,9 @@ def fix_unmapped_glyphs(text: str, scripts: str = "unicode") -> str:
 
 def fix_numbers(text: str, scripts: str = "unicode") -> str:
     # "8.102× 10⁻³" / "8.102 x10⁻³" -> "8.102 × 10⁻³"
-    # A typographic minus after the 10 ("x 10−3") also marks an exponent; a
-    # hyphen doesn't ("2 x 10-15 min" is a range).
-    text = re.sub(rf"(\d)\s*[×xX]\s*10(?=[{SUP_CHARS}]|<sup>|−\d)", r"\1 × 10", text)
-    # Exponent that lost its raising: "1.5 × 10−3" -> "1.5 × 10⁻³"
-    text = re.sub(
-        r"(\d) × 10([−-])(\d{1,3})(?![\d.,])",
-        lambda m: f"{m.group(1)} × 10" + (
-            f"<sup>−{m.group(3)}</sup>" if scripts == "html"
-            else "⁻" + "".join(SUPERSCRIPTS[d] for d in m.group(3))
-        ),
-        text,
-    )
+    # Require explicit superscripts or baseline evidence from pdf_hints.
+    # Flat "2 × 10-15 min" could be a range, "2 × 10−3" a subtraction.
+    text = re.sub(rf"(\d)[ \t]*[×xX][ \t]*10(?=[{SUP_CHARS}]|<sup>)", r"\1 × 10", text)
     # Isotopes: "⁶ Li" -> "⁶Li", only where the superscript starts a word
     # (after a space, bracket or slash — a footnote mark follows a word or
     # punctuation: "result.¹ In this"). Element symbols that are also words
@@ -350,6 +341,10 @@ _SPACED_HEADINGS = {
 _FIGURE_TEXT = re.compile(
     r"<!-- Start of picture text -->.*?<!-- End of picture text -->\n?", re.DOTALL
 )
+
+
+def without_figure_text(text: str) -> str:
+    return _FIGURE_TEXT.sub("", text)
 
 
 def fix_spacing(text: str) -> str:
@@ -404,7 +399,7 @@ def postprocess(
     for lig, plain in _LIGATURES.items():
         text = text.replace(lig, plain)
     if not keep_figure_text:
-        text = _FIGURE_TEXT.sub("", text)
+        text = without_figure_text(text)
     text = fix_accents(text, accent_words)
     if extra_accents and accent_words:
         text = fix_moved_accents(text, accent_words, extra_accents)

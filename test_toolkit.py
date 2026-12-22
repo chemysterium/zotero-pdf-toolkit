@@ -409,6 +409,59 @@ class ToolkitTests(unittest.TestCase):
         self.assertTrue(any(len(fragment) <= 4000 for fragment in recovery_fragments))
         self.assertEqual(len(final_prompts), 2)
 
+    def test_gui_compact_layout_and_format_preview(self):
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tk is not installed")
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No graphical session")
+        from zotero_pdf_toolkit.gui import ToolkitWindow
+
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0.0)
+        self.enterContext(patch("zotero_pdf_toolkit.settings.GUI_SETTINGS_PATH", self.root / "gui.json"))
+        self.enterContext(patch("zotero_pdf_toolkit.settings.MODEL_CREDENTIALS_DIR", self.root / "tokens"))
+        self.enterContext(patch("zotero_pdf_toolkit.settings.ZOTERO_CREDENTIAL_PATH", self.root / "zotero.json"))
+        window = ToolkitWindow(root)
+        self.addCleanup(lambda: root.after_cancel(window.poll_timer))
+        self.addCleanup(lambda: root.after_cancel(window.measure_timer))
+        root.geometry("%dx%d" % root.minsize())
+        root.update()
+        self.assertTrue(window.source_hint.winfo_ismapped())
+        self.assertEqual(window.source_text.get(), "")
+        self.assertEqual(window.output.get(), "")
+        window.source.set("Zotero collection")
+        window.source_changed()
+        window.source_text.set("Sample")
+        window.action.set("Full text and summary")
+        window.summary_target.set("Markdown file and Zotero note")
+        window.summary_changed()
+        window.ocr_mode.set("All pages")
+        window.stop_button.configure(state="normal", text="Stop processing")
+        root.update()
+        self.assertFalse(window.source_hint.winfo_ismapped())
+        for control in (window.run_button, window.stop_button, window.preview_button,
+                        window.config_button, window.validation_switch):
+            self.assertTrue(control.winfo_ismapped())
+            self.assertGreaterEqual(control.winfo_width() + 1, control.winfo_reqwidth())
+        self.assertGreater(window.log_box.winfo_height(), window.ui.fixed.metrics("linespace"))
+        window.ocr_mode_box.event_generate("<MouseWheel>", delta=120)
+        root.update()
+        self.assertEqual(window.ocr_mode.get(), "All pages")
+        window.notebook.select(window.formatting_tab)
+        root.update()
+        self.assertIn("H₂O", window.script_sample.cget("text"))
+        window.scripts.set("html")
+        self.assertIn("H<sub>2</sub>O", window.script_sample.cget("text"))
+        window.append_job_line("  Warning: sample\n")
+        window.append_job_line("  Error: sample\n")
+        self.assertTrue(window.log_box.tag_ranges("review"))
+        self.assertTrue(window.log_box.tag_ranges("error"))
+        self.assertFalse(window.empty_log.winfo_manager())
+
     def test_gui_remembers_preferences_and_stops_running_jobs(self):
         try:
             import tkinter as tk
@@ -473,6 +526,12 @@ class ToolkitTests(unittest.TestCase):
         note_log = window.log_box.get("1.0", "end")
         self.assertIn("as an AI Summary note", note_log)
         self.assertNotIn("dřívější-export", note_log)
+        window.ocr_mode.set("All pages")
+        self.assertTrue(window.force_ocr_hint.grid_info())
+        window.show_configuration()
+        self.assertIn("All pages can lose ±", window.log_box.get("1.0", "end"))
+        window.ocr_mode.set("Automatic")
+        self.assertFalse(window.force_ocr_hint.grid_info())
         window.action.set("Full text and summary")
         window.summary_changed()
         self.assertTrue(all(control.instate(["!disabled"]) for control in window.output_controls))

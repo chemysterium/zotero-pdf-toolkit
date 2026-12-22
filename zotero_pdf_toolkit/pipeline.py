@@ -332,7 +332,14 @@ class Batch:
         scratch_dir = TemporaryDirectory(prefix="zotero-pdf-") if pages else nullcontext()
         with scratch_dir as scratch:
             converted = path
+            sources = {}
             if pages:
+                with pymupdf.open(path) as original:
+                    for number in pages:
+                        page = original[number - 1]
+                        text = ocr.page_text(page).strip()
+                        reliable = args.ocr == "force" and not ocr.needs_ocr(page, text)
+                        sources[number] = extract.original_layer(page, text, reliable)
                 converted = Path(scratch) / "ocr.pdf"
                 ocr.repair_pdf(path, converted, pages, args.ocr_lang, self.review)
                 if ocr.page_count(converted) != count:
@@ -345,14 +352,20 @@ class Batch:
             result = extract.pdf_to_markdown(
                 converted, scripts=args.scripts, equation_mode=args.equations,
                 page_separators=args.page_separators, guess_glyphs=args.guess_glyphs,
-                keep_figure_text=args.keep_figure_text, article=analysis,
+                keep_figure_text=args.keep_figure_text, article=analysis, ocr_sources=sources,
             )
-        if result.ocr_layer_pages:
-            log(f"  OCR text on PDF page(s) {', '.join(map(str, result.ocr_layer_pages))}.")
+        if result.existing_ocr_pages:
+            log(f"  Pre-existing invisible text on PDF page(s) {', '.join(map(str, result.existing_ocr_pages))}.")
         if result.textless_pages:
             log(f"  Warning: no text on pages {', '.join(map(str, result.textless_pages))}.")
-        if result.text_fallback_pages:
-            log(f"  Warning: plain text on pages {', '.join(map(str, result.text_fallback_pages))}.")
+        for reason in dict.fromkeys(result.fallback_reasons.values()):
+            numbers = [str(n) for n, why in result.fallback_reasons.items() if why == reason]
+            log(f"  Warning: plain text on PDF page(s) {', '.join(numbers)} ({reason}).")
+        if result.symbol_warnings:
+            log("  Review required: check scientific symbols, units and scripts on PDF page(s) "
+                + ", ".join(map(str, result.symbol_warnings)) + ".")
+        if result.tables < result.table_regions:
+            log("  Review required: fewer Markdown tables than detected table regions.")
         if result.unresolved_glyphs:
             log(f"  Warning: unrecognized characters ({result.unresolved_glyphs}).")
         if result.omitted_formulas:
@@ -365,7 +378,10 @@ class Batch:
             log(f"  Approximate equation transcriptions ({result.recovered_formulas}).")
         log(f"  Extraction quality: original pages {result.pages}, excluded {len(analysis.excluded)}, "
             f"exported {result.pages - len(analysis.excluded)}, OCR pages {len(result.ocr_layer_pages)}, "
-            f"tables detected {result.tables}, unrecognized characters {result.unresolved_glyphs}, "
+            f"OCR this run {len(result.ocr_processed_pages)}, plain text {len(result.text_fallback_pages)}, "
+            f"table regions {result.table_regions}, Markdown tables {result.tables}, "
+            f"repaired tables {result.table_repairs}, restored notation {result.symbol_repairs}, "
+            f"unrecognized characters {result.unresolved_glyphs}, "
             f"approximate equations {result.recovered_formulas}, omitted equations {result.omitted_formulas}, "
             f"possible column order issues {len(result.column_warnings)}.")
         return result.markdown, result

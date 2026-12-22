@@ -10,6 +10,7 @@ from queue import Empty, Queue
 from threading import Thread
 from tkinter import filedialog, messagebox, ttk
 
+from . import gui_style as theme
 from .hardware import cpu_usage
 from .progress import read_progress
 from .settings import (
@@ -63,8 +64,12 @@ class ToolkitWindow:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("Zotero PDF Toolkit")
-        root.geometry("900x700")
-        root.minsize(740, 600)
+        self.ui = ui = theme.Appearance(root)
+        px = ui.px
+        width = min(px(980), root.winfo_screenwidth() - 24)
+        height = min(px(760), root.winfo_screenheight() - 86)
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(px(740), width), min(px(600), height))
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.source = tk.StringVar(value=next(iter(SOURCES)))
@@ -125,58 +130,85 @@ class ToolkitWindow:
         self.stop_requested = False
         self.measure_active = False
 
-        layout = ttk.Frame(root, padding=16)
+        layout = ttk.Frame(root, style="Base.TFrame", padding=(px(20), 0, px(20), px(18)))
         layout.pack(fill="both", expand=True)
         layout.columnconfigure(0, weight=1)
-        layout.rowconfigure(3, weight=1)
+        layout.rowconfigure(3, weight=1, minsize=px(138))
+        self.header = ttk.Frame(layout, style="Base.TFrame", padding=(0, px(14)))
+        self.header.grid(row=0, column=0, sticky="ew")
+        ttk.Label(self.header, image=ui.logo, style="Title.TLabel").pack(side="left")
+        ttk.Label(self.header, text="Zotero PDF Toolkit", style="Title.TLabel").pack(side="left", padx=px(11))
+        self.status_label = ttk.Label(self.header, textvariable=self.status, style="Ready.TLabel")
+        self.status_label.pack(side="right")
+        self.status.trace_add("write", self.status_changed)
+        ttk.Label(self.header, textvariable=self.cpu_text, style="CPU.TLabel").pack(side="right", padx=(5, px(20)))
+        ttk.Label(self.header, image=ui.icon("cpu", 18, theme.MUTED), style="CPU.TLabel").pack(side="right")
 
-        notebook = ttk.Notebook(layout)
-        notebook.grid(row=0, column=0, sticky="ew")
-        job = self.tab(notebook, "Processing")
-        self.cleanup_tab = cleanup = self.tab(notebook, "Article cleanup")
-        review = self.tab(notebook, "OCR review")
-        model = self.tab(notebook, "Summary model")
-        zotero = self.tab(notebook, "Zotero")
-        formatting = self.tab(notebook, "Formatting")
-        self.notebook = notebook
-        self.review_tab, self.model_tab, self.zotero_tab, self.formatting_tab = review, model, zotero, formatting
+        self.panel = ttk.Frame(layout, style="Card.TFrame", padding=(px(10), px(9)))
+        self.panel.grid(row=1, column=0, sticky="nsew")
+        self.notebook = notebook = ttk.Notebook(self.panel)
+        notebook.pack(fill="both", expand=True)
+        self.processing_tab = theme.FormPage(notebook, "Processing", ui)
+        self.cleanup_tab = theme.FormPage(notebook, "Article cleanup", ui)
+        self.review_tab = theme.FormPage(notebook, "OCR review", ui)
+        self.model_tab = theme.FormPage(notebook, "Summary model", ui)
+        self.zotero_tab = theme.FormPage(notebook, "Zotero", ui)
+        self.formatting_tab = theme.FormPage(notebook, "Formatting", ui)
+        job = self.processing_tab.body
+        cleanup, review = self.cleanup_tab.body, self.review_tab.body
+        model, zotero, formatting = self.model_tab.body, self.zotero_tab.body, self.formatting_tab.body
+        notebook.enable_traversal()
+        for event in ("<FocusIn>", *theme.FormPage.WHEEL_EVENTS):
+            root.bind(event, theme.FormPage.handle_event, add=True)
 
-        self.choice(job, 0, "Source", self.source, SOURCES, self.source_changed)
-        ttk.Label(job, text="Selection").grid(row=1, column=0, sticky="w", pady=4)
+        for row in (2, 7):
+            ttk.Frame(job, style="Rule.TFrame", height=1).grid(
+                row=row, column=0, columnspan=3, sticky="ew", pady=px(9),
+            )
+        self.choice(job, 0, "Source", self.source, SOURCES, self.source_changed, icon="folder")
+        self.recursive_button = ttk.Checkbutton(job, text="Include subfolders", variable=self.recursive)
+        self.recursive_button.grid(row=0, column=2, sticky="w")
+        ttk.Label(job, text="Selection").grid(row=1, column=0, sticky="w", padx=(px(27), 0))
         self.source_entry = ttk.Entry(job, textvariable=self.source_text)
-        self.source_entry.grid(row=1, column=1, sticky="ew", padx=(8, 8), pady=4)
+        self.source_entry.grid(row=1, column=1, sticky="ew", padx=8, pady=4)
         self.source_button = ttk.Button(job, text="Browse…", command=self.choose_source)
         self.source_button.grid(row=1, column=2, sticky="ew", pady=4)
-        self.choice(job, 2, "Output", self.action, ACTIONS, self.summary_changed)
+
+        self.choice(job, 3, "Output", self.action, ACTIONS, self.summary_changed, icon="file")
+        self.force_button = ttk.Checkbutton(job, text="Overwrite Markdown files", variable=self.force)
+        self.force_button.grid(row=3, column=2, sticky="w")
         self.summary_target_box = self.choice(
-            job, 3, "Save summary as", self.summary_target, SUMMARY_TARGETS, self.summary_changed,
+            job, 4, "Save summary as", self.summary_target, SUMMARY_TARGETS, self.summary_changed,
         )
         self.pdf_target_box = self.choice(
-            job, 3, "PDF destination", self.pdf_target, PDF_TARGETS, self.summary_changed,
+            job, 4, "PDF destination", self.pdf_target, PDF_TARGETS, self.summary_changed,
         )
-        self.pdf_hint = ttk.Label(job)
-        self.pdf_hint.grid(row=3, column=2, sticky="w")
-        self.note_hint = ttk.Label(job, text="AI Summary note\non the Zotero item")
-        self.note_hint.grid(row=3, column=2, sticky="w")
-        self.output_controls = self.entry(job, 4, "Output folder", self.output, directory=True)
-        options = ttk.Frame(job)
-        options.grid(row=5, column=1, columnspan=2, sticky="w", padx=8, pady=4)
-        self.recursive_button = ttk.Checkbutton(options, text="Include subfolders", variable=self.recursive)
-        self.recursive_button.pack(side="left", padx=(0, 16))
-        self.force_button = ttk.Checkbutton(options, text="Overwrite Markdown files", variable=self.force)
-        self.force_button.pack(side="left")
-        self.ocr_mode_box = self.choice(job, 6, "PDF OCR", self.ocr_mode, OCR_MODES)
+        self.pdf_hint = ttk.Label(job, style="Hint.TLabel")
+        self.pdf_hint.grid(row=4, column=2, sticky="w")
+        self.note_hint = ttk.Label(job, text="AI Summary note\non the Zotero item", style="Hint.TLabel")
+        self.note_hint.grid(row=4, column=2, sticky="w")
+        self.output_controls = self.entry(job, 5, "Output folder", self.output, directory=True)
+        self.source_hint = theme.EntryHint(self.source_entry, self.source_text, px(10), self.source_button.invoke)
+        self.output_hint = theme.EntryHint(self.output_controls[1], self.output, px(10))
+        self.ocr_mode_box = self.choice(job, 8, "PDF OCR", self.ocr_mode, OCR_MODES, icon="scan")
         self.review_switch = ttk.Checkbutton(job, text="Review OCR with a model", variable=self.ocr_review)
-        self.review_switch.grid(row=6, column=2, sticky="w")
-        self.language_controls = self.entry(job, 7, "Tesseract language", self.ocr_lang)
-        self.lang_hint = ttk.Label(job, text="e.g. eng or ces+eng")
-        self.lang_hint.grid(row=7, column=2, sticky="w")
+        self.review_switch.grid(row=8, column=2, sticky="w")
+        self.language_controls = self.entry(job, 9, "Tesseract language", self.ocr_lang)
+        for label in (self.summary_target_box.caption, self.pdf_target_box.caption,
+                      self.output_controls[0], self.language_controls[0]):
+            label.grid_configure(padx=(px(27), 0))
+        self.lang_hint = ttk.Label(job, text="e.g. eng or ces+eng", style="Hint.TLabel")
+        self.lang_hint.grid(row=9, column=2, sticky="w", padx=3)
+        self.force_ocr_hint = ttk.Label(
+            job, text="All pages can lose ±, units and indices. Automatic keeps usable PDF text.",
+            style="Warning.TLabel", wraplength=px(460),
+        )
 
         self.review_option = ttk.Checkbutton(
             review, text="Check Tesseract words against the page image", variable=self.ocr_review,
         )
         self.review_option.grid(row=0, column=1, columnspan=2, sticky="w", padx=8, pady=4)
-        self.choice(review, 1, "OCR provider", self.ocr_provider, DEFAULT_URLS, self.ocr_provider_changed)
+        self.choice(review, 1, "OCR provider", self.ocr_provider, DEFAULT_URLS, self.ocr_provider_changed, icon="scan")
         self.entry(review, 2, "Server URL", self.ocr_url)
         ttk.Label(review, text="OCR model").grid(row=3, column=0, sticky="w")
         self.ocr_model_box = ttk.Combobox(review, textvariable=self.ocr_model)
@@ -187,24 +219,25 @@ class ToolkitWindow:
         ttk.Button(review, text="Save token", command=lambda: self.save_token(ocr=True)).grid(
             row=4, column=2, sticky="ew",
         )
-        ttk.Label(review, textvariable=self.ocr_token_status).grid(row=5, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(review, style="Hint.TLabel", textvariable=self.ocr_token_status).grid(
+            row=5, column=1, sticky="w", padx=8, pady=4)
         ttk.Button(review, text="Test OCR", command=self.test_ocr_model).grid(row=5, column=2, sticky="ew")
-        ttk.Label(review, text="Tokens are shared with the Summary model tab and stored unencrypted.").grid(
+        ttk.Label(review, style="Hint.TLabel", text="Tokens are shared with the Summary model tab and stored unencrypted.").grid(
             row=6, column=1, columnspan=2, sticky="w", padx=8, pady=4,
         )
-        ttk.Label(review, text="OCR review sends page images to this server. Optional cover checks use it too.\n"
+        ttk.Label(review, style="Hint.TLabel", text="OCR review sends page images to this server. Optional cover checks use it too.\n"
                                "Test OCR sends a synthetic image with a random number.").grid(
             row=7, column=1, columnspan=2, sticky="w", padx=8, pady=4,
         )
 
-        self.choice(model, 0, "Summary provider", self.provider, DEFAULT_URLS, self.provider_changed)
+        self.choice(model, 0, "Summary provider", self.provider, DEFAULT_URLS, self.provider_changed, icon="cpu")
         self.entry(model, 1, "Server URL", self.url)
         ttk.Label(model, text="Model").grid(row=2, column=0, sticky="w")
         self.model_box = ttk.Combobox(model, textvariable=self.model)
         self.model_box.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
         ttk.Button(model, text="List models", command=self.list_models).grid(row=2, column=2, sticky="ew", pady=4)
         self.entry(model, 3, "Summary language", self.language)
-        ttk.Label(model, text="e.g. auto, en or cs").grid(row=3, column=2, sticky="w")
+        ttk.Label(model, text="e.g. auto, en or cs", style="Hint.TLabel").grid(row=3, column=2, sticky="w")
         self.choice(model, 4, "Summary style", self.style, SUMMARY_STYLES)
         ttk.Label(model, text="API token").grid(row=5, column=0, sticky="w")
         self.token_entry = ttk.Entry(model, textvariable=self.token, show="*")
@@ -212,40 +245,42 @@ class ToolkitWindow:
         ttk.Button(model, text="Save token", command=self.save_token).grid(
             row=5, column=2, sticky="ew", pady=4,
         )
-        ttk.Label(model, textvariable=self.token_status).grid(
+        ttk.Label(model, style="Hint.TLabel", textvariable=self.token_status).grid(
             row=6, column=1, sticky="w", padx=8, pady=4,
         )
         self.delete_token_button = ttk.Button(model, text="Remove token", command=self.delete_token)
         self.delete_token_button.grid(row=6, column=2, sticky="ew", pady=4)
-        ttk.Label(model, text="Tokens are stored in a local file without encryption.").grid(
+        ttk.Label(model, style="Hint.TLabel", text="Tokens are stored in a local file without encryption.").grid(
             row=7, column=1, columnspan=2, sticky="w", padx=8, pady=4,
         )
 
         self.web_switch = ttk.Checkbutton(zotero, text="Use the Zotero Web API", variable=self.web)
         self.web_switch.grid(row=0, column=1, sticky="w", padx=8, pady=4)
         self.web_required = tk.BooleanVar(value=True)
-        self.choice(zotero, 1, "Library type", self.zotero_library, ZOTERO_LIBRARIES)
+        self.choice(zotero, 1, "Library type", self.zotero_library, ZOTERO_LIBRARIES, icon="folder")
         self.entry(zotero, 2, "Library ID", self.zotero_id)
-        ttk.Label(zotero, text="Optional for personal libraries").grid(row=2, column=2, sticky="w")
+        ttk.Label(zotero, style="Hint.TLabel", text="Optional for personal libraries").grid(row=2, column=2, sticky="w")
         ttk.Label(zotero, text="Zotero API key").grid(row=3, column=0, sticky="w")
         self.zotero_key_entry = ttk.Entry(zotero, textvariable=self.zotero_api_key, show="*")
         self.zotero_key_entry.grid(row=3, column=1, sticky="ew", padx=8, pady=4)
         ttk.Button(zotero, text="Save credentials", command=self.save_zotero_access).grid(
             row=3, column=2, sticky="ew", pady=4,
         )
-        ttk.Label(zotero, textvariable=self.zotero_status).grid(row=4, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(zotero, style="Hint.TLabel", textvariable=self.zotero_status).grid(
+            row=4, column=1, sticky="w", padx=8, pady=4)
         self.entry(zotero, 5, "Zotero storage", self.storage, directory=True)
         self.entry(zotero, 6, "Linked attachments", self.linked, directory=True)
 
-        self.cover_box = self.choice(cleanup, 0, "Opening PDF pages", self.cover_mode, COVER_MODES)
-        ttk.Label(cleanup, text="Check up to three leading sheets. Uncertain pages stay in the text.\n"
-                  "These settings do not change the PDF.", wraplength=480).grid(
+        self.cover_box = self.choice(cleanup, 0, "Opening PDF pages", self.cover_mode, COVER_MODES, icon="file")
+        ttk.Label(cleanup, style="Hint.TLabel", text="Check up to three leading sheets. Uncertain pages stay in the text.\n"
+                  "These settings do not change the PDF.", wraplength=px(450)).grid(
             row=1, column=1, sticky="w", padx=8, pady=(0, 8))
         self.cover_switch = ttk.Checkbutton(cleanup, text="Check uncertain covers with the OCR model",
                                              variable=self.verify_covers)
         self.cover_switch.grid(row=2, column=1, sticky="w", padx=8, pady=4)
-        ttk.Label(cleanup, text="Sends those page images to the OCR review server during Run only.",
-                  wraplength=480).grid(row=3, column=1, sticky="w", padx=8, pady=(0, 8))
+        ttk.Label(cleanup, style="Hint.TLabel", text="Sends those page images to the OCR review server during Run only.",
+                  wraplength=px(450)).grid(row=3, column=1, sticky="w", padx=8, pady=(0, 8))
+        ttk.Label(cleanup, text="Article content", style="Heading.TLabel").grid(row=4, column=0, sticky="w")
         self.metadata_switch = ttk.Checkbutton(cleanup, text="Compare PDF with Zotero title, authors and DOI",
                                                variable=self.check_metadata)
         self.metadata_switch.grid(row=4, column=1, sticky="w", padx=8, pady=4)
@@ -256,44 +291,78 @@ class ToolkitWindow:
                                            variable=self.separators)
         self.page_switch.grid(row=6, column=1, sticky="w", padx=8, pady=4)
 
-        self.choice(formatting, 0, "Superscripts and subscripts", self.scripts, ("unicode", "html"))
+        self.choice(formatting, 0, "Superscripts and subscripts", self.scripts, ("unicode", "html"), icon="file")
         ttk.Checkbutton(formatting, text="Include approximate equation transcriptions", variable=self.equations).grid(
             row=1, column=1, columnspan=2, sticky="w", padx=8, pady=4,
         )
+        ttk.Frame(formatting, style="Rule.TFrame", height=1).grid(
+            row=2, column=0, columnspan=3, sticky="ew", pady=px(16))
+        ttk.Label(formatting, text="Markdown preview", style="Heading.TLabel").grid(row=3, column=0, sticky="nw")
+        self.script_sample = ttk.Label(formatting, font=ui.fixed, foreground=theme.TEAL, background=theme.HOVER,
+                                       padding=px(14), justify="left")
+        self.script_sample.grid(row=3, column=1, sticky="ew", padx=8)
+        self.scripts.trace_add("write", self.preview_format)
+        self.preview_format()
+        for page in notebook.winfo_children():
+            page.bind_pickers()
 
-        controls = ttk.Frame(layout, padding=(0, 12, 0, 8))
-        controls.grid(row=1, column=0, sticky="ew")
-        self.run_button = ttk.Button(controls, text="Run", command=self.run)
-        self.preview_button = ttk.Button(controls, text="Dry run", command=lambda: self.run(dry_run=True))
+        controls = ttk.Frame(layout, style="Base.TFrame", padding=(0, px(13)))
+        controls.grid(row=2, column=0, sticky="ew")
+        controls.columnconfigure(1, weight=1)
+        self.config_button = ttk.Button(controls, text="Show settings", command=self.show_configuration,
+                                        style="Quiet.TButton", image=ui.icon("settings"), compound="left")
         self.validation_switch = ttk.Checkbutton(
-            controls, text="Validate OCR during dry run", variable=self.validate_ocr,
+            controls, text="Validate OCR during dry run", style="Base.TCheckbutton", variable=self.validate_ocr,
         )
-        self.config_button = ttk.Button(controls, text="Show settings", command=self.show_configuration)
-        self.stop_button = ttk.Button(controls, text="Stop", command=self.stop_job, state="disabled")
-        buttons = (self.run_button, self.preview_button, self.validation_switch, self.config_button, self.stop_button)
-        for column, button in enumerate(buttons):
-            button.grid(row=0, column=column, padx=(0, 8), sticky="w")
-        ttk.Label(controls, textvariable=self.status).grid(row=1, column=0, columnspan=len(buttons),
-                                                         sticky="w", pady=(4, 0))
-        metrics = ttk.Frame(layout, padding=(0, 0, 0, 8))
-        metrics.grid(row=2, column=0, sticky="ew")
-        self.progress_bar = ttk.Progressbar(metrics, maximum=1)
-        self.progress_bar.pack(fill="x")
-        ttk.Label(metrics, textvariable=self.progress_text).pack(anchor="w", pady=(3, 0))
-        ttk.Label(metrics, textvariable=self.cpu_text).pack(anchor="w")
-        log_frame = ttk.LabelFrame(layout, text="Activity", padding=6)
+        self.preview_button = ttk.Button(controls, text="Dry run", command=lambda: self.run(dry_run=True),
+                                         image=ui.icon("preview", 17, theme.TEAL), compound="left",
+                                         style="Action.TButton")
+        self.stop_button = ttk.Button(controls, text="Stop", command=self.stop_job, state="disabled",
+                                      image=ui.icon("stop", 14, theme.DISABLED), compound="left", style="Stop.TButton")
+        self.run_button = ttk.Button(controls, text="Run", command=self.run, style="Run.TButton",
+                                     image=ui.icon("run", 16, theme.PAPER), compound="left")
+        self.config_button.grid(row=0, column=0, sticky="w")
+        self.validation_switch.grid(row=0, column=1, sticky="e", padx=px(10))
+        self.preview_button.grid(row=0, column=2, sticky="e", padx=(0, px(10)))
+        self.stop_button.grid(row=0, column=3, sticky="e", padx=(0, px(10)))
+        self.run_button.grid(row=0, column=4, sticky="ew", ipadx=px(14))
+        controls.bind("<Configure>", self.fit_controls)
+
+        log_frame = ttk.Frame(layout, style="Card.TFrame", padding=(px(17), px(11), px(17), px(10)))
         log_frame.grid(row=3, column=0, sticky="nsew")
-        filters = ttk.Frame(log_frame)
-        filters.pack(fill="x", pady=(0, 4))
-        ttk.Checkbutton(filters, text="Errors only", variable=self.errors_only,
-                        command=lambda: self.apply_log_filter("errors")).pack(side="left")
-        ttk.Checkbutton(filters, text="Needs review", variable=self.review_only,
-                        command=lambda: self.apply_log_filter("review")).pack(side="left", padx=14)
-        self.log_box = tk.Text(log_frame, height=8, wrap="word", state="disabled", padx=6, pady=6)
-        scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_box.yview)
-        self.log_box.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
+        log_frame.columnconfigure(1, weight=1)
+        log_frame.rowconfigure(2, weight=1)
+        ttk.Label(log_frame, text="Activity", image=ui.icon("activity", 18, theme.TEAL),
+                  style="Heading.TLabel", compound="left").grid(row=0, column=0, sticky="w")
+        self.progress_label = ttk.Label(log_frame, textvariable=self.progress_text,
+                                        style="Hint.TLabel", width=1)
+        self.progress_label.grid(row=0, column=1, sticky="ew", padx=px(16))
+        ttk.Checkbutton(log_frame, text="Needs review", variable=self.review_only,
+                        command=lambda: self.apply_log_filter("review")).grid(row=0, column=2)
+        ttk.Checkbutton(log_frame, text="Errors only", variable=self.errors_only,
+                        command=lambda: self.apply_log_filter("errors")).grid(row=0, column=3, padx=(px(12), 0))
+        self.progress_bar = ttk.Progressbar(log_frame, maximum=1)
+        self.progress_bar.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(px(9), px(5)))
+        body = ttk.Frame(log_frame)
+        body.grid(row=2, column=0, columnspan=4, sticky="nsew")
+        self.log_box = tk.Text(body, height=1, width=1, wrap="word", state="disabled", padx=2, pady=4,
+                               background=theme.PAPER, foreground=theme.TEXT, selectbackground=theme.TEAL,
+                               selectforeground=theme.PAPER, font=ui.fixed, borderwidth=0, highlightthickness=0,
+                               spacing1=1, spacing3=2)
+        self.log_scroll = ttk.Scrollbar(body, orient="vertical", command=self.log_box.yview)
+        self.log_box.configure(yscrollcommand=self.scroll_log)
         self.log_box.pack(side="left", fill="both", expand=True)
+        self.log_box.tag_configure("review", foreground=theme.AMBER, background="#fff6e3")
+        self.log_box.tag_configure("error", foreground=theme.RED, background="#fff0f1")
+        for tag in ("error-context", "review-context"):
+            self.log_box.tag_configure(tag, foreground=theme.INK, font=ui.strong)
+        self.empty_log = ttk.Frame(body)
+        ttk.Label(self.empty_log, text="No activity yet", style="Heading.TLabel").pack()
+        ttk.Label(self.empty_log, text="Choose Dry run to preview files and outputs.",
+                  style="Hint.TLabel").pack(pady=(3, 0))
+        self.empty_log.place(relx=.5, rely=.5, anchor="center")
+        layout.bind("<Configure>", self.fit_panel)
+        self.panel.bind("<Configure>", self.fit_panel)
         self.restore_preferences()
         self.apply_log_filter()
         self.refresh_zotero_access()
@@ -306,15 +375,48 @@ class ToolkitWindow:
         cpu_usage()
         self.measure_timer = root.after(400, self.measure_utilization)
 
-    def tab(self, notebook, title):
-        frame = ttk.Frame(notebook, padding=12)
-        frame.columnconfigure(1, weight=1)
-        notebook.add(frame, text=title)
-        return frame
+    def scroll_log(self, first, last):
+        if float(first) <= 0 and float(last) >= 1:
+            self.log_scroll.pack_forget()
+        else:
+            self.log_scroll.pack(side="right", fill="y", before=self.log_box)
+        self.log_scroll.set(first, last)
 
-    def choice(self, parent, row, label, variable, values, callback=None):
+    def fit_controls(self, event):
+        compact = event.width < self.ui.px(790)
+        for button in (self.config_button, self.preview_button, self.run_button):
+            button.configure(compound="text" if compact else "left")
+        self.run_button.grid_configure(ipadx=self.ui.px(4 if compact else 14))
+
+    def fit_panel(self, _event=None):
+        """On short screens let the settings scroll first, leaving room for the log."""
+        layout = self.panel.master
+        small = layout.winfo_reqheight() > layout.winfo_height()
+        layout.rowconfigure(1, weight=int(small))
+
+    def status_changed(self, *_):
+        status = self.status.get().lower()
+        if "error" in status or "cannot" in status:
+            style = "Error"
+        elif "stop" in status:
+            style = "Stopped"
+        else:
+            style = "Busy" if self.busy else "Ready"
+        self.status_label.configure(style=style + ".TLabel")
+
+    def preview_format(self, *_):
+        from .miner.sciformat import convert_scripts
+
+        sample = "H<sub>2</sub>O\n1.5 Ω cm<sup>2</sup>\n10<sup>−3</sup> mol/L"
+        self.script_sample.configure(text=convert_scripts(sample, self.scripts.get()))
+
+    def choice(self, parent, row, label, variable, values, callback=None, *, icon=None):
         box = ttk.Combobox(parent, textvariable=variable, values=list(values), state="readonly")
-        box.caption = ttk.Label(parent, text=label)
+        if icon:
+            box.caption = ttk.Label(parent, text=label, image=self.ui.icon(icon, 19, theme.TEAL),
+                                    compound="left", style="Heading.TLabel")
+        else:
+            box.caption = ttk.Label(parent, text=label)
         box.caption.grid(row=row, column=0, sticky="w", pady=4)
         box.grid(row=row, column=1, sticky="ew", padx=8, pady=4)
         if callback:
@@ -382,11 +484,18 @@ class ToolkitWindow:
         state = "normal" if self.writes_files() else "disabled"
         for control in self.output_controls:
             control.configure(state=state)
+        self.source_hint.show({
+            "--files": "Select PDF files" if pdf else "Select PDF, DOCX or Markdown files",
+            "--directory": "Select a folder",
+            "--zotero-item": "Enter an item key or title",
+            "--zotero-collection": "Enter a collection name or key",
+        }.get(SOURCES[self.source.get()], ""))
+        self.output_hint.show("Default output folder" if zotero else "Next to the source files")
         self.force_button.configure(state="disabled" if pdf else state)
         if pdf:
-            self.force_button.pack_forget()
+            self.force_button.grid_remove()
         else:
-            self.force_button.pack(side="left")
+            self.force_button.grid()
         self.notebook.tab(self.model_tab, state="normal" if summary else "disabled")
         self.notebook.tab(self.formatting_tab, state="disabled" if pdf else "normal")
         self.notebook.tab(self.zotero_tab, state="normal" if zotero else "disabled")
@@ -439,6 +548,10 @@ class ToolkitWindow:
             state="readonly" if self.has_pdf_input() and not self.searchable() else "disabled",
         )
         state = "disabled" if self.effective_ocr() == "off" else "normal"
+        if self.effective_ocr() == "force":
+            self.force_ocr_hint.grid(row=10, column=1, columnspan=2, sticky="w", padx=8, pady=(4, 0))
+        else:
+            self.force_ocr_hint.grid_remove()
         for control in (self.review_switch, self.review_option, *self.language_controls, self.lang_hint):
             control.configure(state=state)
         self.validation_switch.configure(state="normal" if not self.busy and self.can_validate_ocr() else "disabled")
@@ -678,6 +791,8 @@ class ToolkitWindow:
         lines.append(f"Include subfolders: {'yes' if recursive else 'no'}")
         mode = self.missing_only.get() if self.searchable() else self.ocr_mode.get()
         lines.append("OCR: off" if self.effective_ocr() == "off" else f"OCR: {mode} ({self.ocr_lang.get().strip()})")
+        if self.effective_ocr() == "force":
+            lines.append("Warning: " + self.force_ocr_hint.cget("text"))
         if self.validate_ocr.get() and self.can_validate_ocr():
             lines.append("Dry run: validate OCR on one synthetic scan"
                          + (" and send it to the OCR review model." if self.reviews_ocr() else "."))
@@ -746,14 +861,23 @@ class ToolkitWindow:
             return
         window = tk.Toplevel(self.root)
         window.title("Zotero collection")
-        window.geometry("470x360")
+        px = self.ui.px
+        window.geometry(f"{px(510)}x{px(395)}")
+        window.minsize(px(320), px(220))
+        window.configure(background=theme.CANVAS)
         window.transient(self.root)
         window.grab_set()
-        items = tk.Listbox(window)
-        scroll = ttk.Scrollbar(window, command=items.yview)
+        ttk.Label(window, text="Select a Zotero collection", style="Title.TLabel").pack(
+            anchor="w", padx=px(16), pady=px(12))
+        choices = ttk.Frame(window, style="Card.TFrame", padding=px(10))
+        choices.pack(fill="both", expand=True, padx=px(16))
+        items = tk.Listbox(choices, height=1, font=self.ui.regular, background=theme.PAPER, foreground=theme.INK,
+                           selectbackground=theme.TEAL, selectforeground=theme.PAPER, activestyle="none",
+                           borderwidth=0, highlightthickness=0, exportselection=False)
+        scroll = ttk.Scrollbar(choices, command=items.yview)
         items.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
-        items.pack(fill="both", expand=True, padx=8, pady=8)
+        items.pack(fill="both", expand=True)
         entries = [line.split("\t", 1) for line in lines if "\t" in line]
         for key, name in entries:
             items.insert("end", f"{name} ({key})")
@@ -765,7 +889,12 @@ class ToolkitWindow:
 
         items.bind("<Double-1>", select)
         items.bind("<Return>", select)
-        ttk.Button(window, text="Select collection", command=select).pack(pady=(0, 8))
+        window.bind("<Escape>", lambda _: window.destroy())
+        actions = ttk.Frame(window, style="Base.TFrame")
+        actions.pack(fill="x", padx=px(16), pady=px(12))
+        ttk.Button(actions, text="Select collection", style="Run.TButton", command=select).pack(side="right")
+        ttk.Button(actions, text="Cancel", style="Quiet.TButton", command=window.destroy).pack(
+            side="right", padx=px(8))
         items.focus_set()
 
     def run(self, dry_run=False):
@@ -852,12 +981,15 @@ class ToolkitWindow:
         self.log_box.tag_configure("review", elide=self.errors_only.get())
 
     def append(self, text, *, error=False, review=False, context=""):
+        if text:
+            self.empty_log.place_forget()
         self.log_box.configure(state="normal")
         if error and context:
             self.log_box.insert("end", context + "\n", ("error-context",))
         if review and context:
             self.log_box.insert("end", context + "\n", ("review-context",))
-        self.log_box.insert("end", text, () if error else ("review",) if review else ("ordinary",))
+        tag = "error" if error else "review" if review else "ordinary"
+        self.log_box.insert("end", text, (tag,))
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -926,6 +1058,7 @@ class ToolkitWindow:
             button.configure(state="disabled")
         stop_text = {"run": "Stop processing", "ocr-test": "Stop test"}
         self.stop_button.configure(text=stop_text.get(kind, "Stop dry run"),
+                                   image=self.ui.icon("stop", 14, theme.RED if cancellable else theme.DISABLED),
                                    state="normal" if cancellable else "disabled")
         status = {"run": "Processing…", "preview": "Preparing dry run…",
                   "ocr-test": "Checking the sample image…"}
@@ -1013,7 +1146,7 @@ class ToolkitWindow:
             for button in (self.run_button, self.preview_button, self.config_button):
                 button.configure(state="normal")
             self.ocr_mode_changed()
-            self.stop_button.configure(text="Stop", state="disabled")
+            self.stop_button.configure(text="Stop", state="disabled", image=self.ui.icon("stop", 14, theme.DISABLED))
             if self.stop_requested and code:
                 if kind == "ocr-test":
                     self.status.set("OCR test stopped")

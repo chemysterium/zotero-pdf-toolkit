@@ -36,10 +36,10 @@ SCRIPT_SIZE_RATIO = 0.85
 SUP_SHIFT = 0.15
 SUB_SHIFT = 0.08
 MAX_SCRIPT_LEN = 12
-# A page with less text than this has no real text layer (a scan).
-MIN_PAGE_CHARS = 80
 # Longer neighbouring "words" are URLs or formula soup, not anchors.
 MAX_CONTEXT = 30
+_SCRIPT_NUMBER = re.compile(r"[0-9+\-−–]+")
+_SYMBOL_PUA = re.compile(r"[\uf020-\uf0ff]")
 
 # Adobe Symbol font encoding. A Symbol font whose text comes out as Latin
 # letters (or as private-use codes) has no Unicode mapping, and all of its
@@ -84,6 +84,10 @@ class Edit:
     target: str
     after: str
     replacement: str
+
+    def numeric_script(self) -> bool:
+        return (self.replacement.startswith(("<sup>", "<sub>"))
+                and _SCRIPT_NUMBER.fullmatch(self.before + self.target + self.after) is not None)
 
 
 @dataclass
@@ -148,8 +152,13 @@ def _symbol_text(text: str, raw_font: bool = True) -> str:
 
 
 def _body_span(spans: list[dict]) -> dict:
-    """The span that sets the line's body size: the one with most characters."""
-    return max(spans, key=lambda s: len(s["text"].strip()) * s["size"])
+    """Prefer the longest run, except when a short formula is mostly indices."""
+    body = max(spans, key=lambda s: len(s["text"].strip()) * s["size"])
+    # In C₁₂H₂₂O₁₁, each pair of lowered digits outweighs its base letter.
+    # A number alone should not set the baseline over larger body text.
+    if len(body["text"].strip()) <= MAX_SCRIPT_LEN and _SCRIPT_NUMBER.fullmatch(body["text"].strip()):
+        return max((s for s in spans if s["text"].strip()), key=lambda s: s["size"])
+    return body
 
 
 def _context(before: str, after: str) -> tuple[str, str]:
@@ -163,10 +172,18 @@ def _context(before: str, after: str) -> tuple[str, str]:
 
 def _line_edits(line: dict, hints: PdfHints) -> list[Edit]:
     spans = [s for s in line["spans"] if s["text"]]
-    if len(spans) < 2 or line.get("dir", (1, 0))[1] != 0:  # skip rotated text
+    if not spans or line.get("dir", (1, 0))[1] != 0:  # skip rotated text
+        return []
+    # A cell can consist of a single encoded Symbol glyph. Only private
+    # codes are safe without context: a lone Latin "m" can also mean metre.
+    if len(spans) == 1 and not (
+        _is_symbol_font(spans[0]["font"]) and _SYMBOL_PUA.search(spans[0]["text"])
+    ):
         return []
     body = _body_span(spans)
     body_size = body["size"]
+    if body_size <= 0:
+        return []
     baseline = body["origin"][1]
     texts = [s["text"] for s in spans]
 
@@ -178,7 +195,12 @@ def _line_edits(line: dict, hints: PdfHints) -> list[Edit]:
         before = "".join(texts[:i])
         after = "".join(texts[i + 1:])
 
-        if _is_symbol_font(span["font"]):
+        shift = (span["origin"][1] - baseline) / body_size
+        small = span["size"] <= body_size * SCRIPT_SIZE_RATIO
+        # A raised sign often uses Symbol while the raised digit beside
+        # it uses the body font. Both belong to the same exponent.
+        script_sign = small and raw in ("+", "-", "−") and (shift <= -SUP_SHIFT or shift >= SUB_SHIFT)
+        if _is_symbol_font(span["font"]) and not script_sign:
             if _is_raw_symbol(raw):
                 hints.raw_symbol_fonts.add(span["font"])
             # Whether the font is unmapped may only become clear later in the
@@ -196,9 +218,8 @@ def _line_edits(line: dict, hints: PdfHints) -> list[Edit]:
                 edits.append(edit)
             continue
 
-        if span["size"] > body_size * SCRIPT_SIZE_RATIO or len(raw) > MAX_SCRIPT_LEN:
+        if not small or len(raw) > MAX_SCRIPT_LEN:
             continue
-        shift = (span["origin"][1] - baseline) / body_size
         if shift <= -SUP_SHIFT:
             tag = "sup"
         elif shift >= SUB_SHIFT:
@@ -215,8 +236,10 @@ def _line_edits(line: dict, hints: PdfHints) -> list[Edit]:
             continue
         if len(left) > MAX_CONTEXT or len(right) > MAX_CONTEXT:
             continue
-        if not re.search(r"[^\d\s.,]", left + raw + right):
-            continue  # "10"+"3" would also match the number 103 elsewhere
+        if not re.search(r"[^\d\s.,]", left + raw + right) and not (
+            tag == "sup" and left.isdigit() and raw.isdigit() and not right
+        ):
+            continue
         edits.append(Edit(left, raw, right, f"<{tag}>{raw}</{tag}>"))
         hints.stats[tag] += 1
     return edits
@@ -365,9 +388,8 @@ def collect_hints(doc, pages: list[int] | None = None) -> PdfHints:
                 page_edits += _line_edits(line, hints)
         hints.glyph_edits[number] = glyph_edits
         hints.edits[number] = page_edits
-        # A scanned page is an image with (next to) no text; a page that is
-        # just a figure or blank has no text either, but it isn't a scan.
-        if page_chars < MIN_PAGE_CHARS and doc[number].get_images():
+        # A successful OCR result can be short, e.g. a single measurement.
+        if not page_chars and doc[number].get_images():
             hints.textless_pages.append(number + 1)
 
     for edit, font in hints.pending_symbols:
@@ -413,16 +435,23 @@ def _edit_pattern(edit: Edit, in_tags: bool = False) -> re.Pattern:
     right for glyph edits, which swap characters and keep the tags.
     """
     whole = edit.before + edit.target + edit.after
-    glue = _TAG_GLUE if in_tags else _GLUE
+    numeric = edit.numeric_script()
+    # Never join distinct numbers ("10 3") or part of a decimal ("103.5")
+    # to form a power. Allow emphasis markers and previously applied tags.
+    inner = r"[_*]{0,3}" if numeric else _GLUE
+    anchors = r"(?:[_*]|</?su[bp]>){0,4}" if numeric else _TAG_GLUE
+    glue = anchors if in_tags else inner
     pattern = (
         (r"(?<![A-Za-z0-9])" if whole[:1].isalnum() else "")
-        + f"({_fragment_pattern(edit.before, _TAG_GLUE)}(?:</su[bp]>)*)"
+        + f"({_fragment_pattern(edit.before, anchors)}(?:</su[bp]>)*)"
         + f"({glue if edit.before or in_tags else ''})"
-        + f"({_fragment_pattern(edit.target, _GLUE, raw=in_tags)})"
+        + f"({_fragment_pattern(edit.target, inner, raw=in_tags)})"
         + f"({glue if edit.after or in_tags else ''}(?:<su[bp]>)*"
-        f"{_fragment_pattern(edit.after, _TAG_GLUE, raw=in_tags)})"
+        f"{_fragment_pattern(edit.after, anchors, raw=in_tags)})"
         + (r"(?![A-Za-z0-9])" if whole[-1:].isalnum() else "")
     )
+    if numeric:
+        pattern = rf"(?<!\d[.,]){pattern}(?![.,]\d)"
     return re.compile(pattern)
 
 
@@ -448,6 +477,34 @@ def _rewrite(match: re.Match, replacement: str) -> str:
     return new
 
 
+def _ambiguous_edits(markdown: str, edits: list[Edit], in_tags: bool) -> set[tuple[str, ...]]:
+    """Skip signs and powers with more possible locations than PDF evidence.
+
+    Count already rendered symbols too. A hint for 10³ must not land on
+    another 103 elsewhere. Flatten only a comparison copy, never the output.
+    """
+    counts = Counter(
+        (e.before, e.target, e.after, e.replacement) for e in edits
+        if "±" in e.replacement or e.numeric_script()
+    )
+    if not counts:
+        return set()
+    flat = re.sub(r"</?su[bp]>", "", markdown)
+    numbers = unicodedata.normalize("NFKC", flat).replace("−", "-").replace("–", "-")
+    ambiguous = set()
+    for key, count in counts.items():
+        edit = Edit(*key)
+        if edit.numeric_script():
+            candidates = numbers
+            edit = Edit(*(s.replace("−", "-").replace("–", "-") for s in key))
+        else:
+            candidates = flat.replace("±", "+") if "+" in edit.target else flat
+        pattern = _edit_pattern(edit, in_tags)
+        if sum(1 for _ in pattern.finditer(candidates)) > count:
+            ambiguous.add(key)
+    return ambiguous
+
+
 def apply_edits(markdown: str, edits: list[Edit], in_tags: bool = False) -> tuple[str, int]:
     """Apply one page's edits to that page's Markdown; returns (text, applied).
 
@@ -457,9 +514,12 @@ def apply_edits(markdown: str, edits: list[Edit], in_tags: bool = False) -> tupl
     inside a <sup>/<sub> was handled by pymupdf4llm and is left alone,
     unless in_tags is set (glyph edits).
     """
+    ambiguous = _ambiguous_edits(markdown, edits, in_tags)
     cursor = 0
     applied = 0
     for edit in edits:
+        if (edit.before, edit.target, edit.after, edit.replacement) in ambiguous:
+            continue
         pattern = _edit_pattern(edit, in_tags)
         found = None
         for start in (cursor, 0):

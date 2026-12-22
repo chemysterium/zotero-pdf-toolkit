@@ -44,7 +44,13 @@ The toolkit looks for several clues, including download notices, citation instru
 
 **Mark original PDF page numbers in Markdown** adds markers such as `<!-- page 3 -->`. The YAML header keeps `pages` as the original count. It also records `original_pages`, `exported_pages`, `excluded_pages`, `ocr_pages` (retained pages read from an OCR layer), `article_start_page` when identified, and `zotero_metadata_check` when applicable. Numbers refer to the PDF file, starting at 1, regardless of printed page labels.
 
-After conversion the activity log reports page counts, detected tables, unrecognized characters, approximate and omitted equations and possible reading-order problems. **Needs review** shows warnings and errors with document names. Alternating column blocks are a cue for manual inspection. These counts describe the extraction and cannot establish scientific accuracy.
+After conversion the activity log reports page counts, table regions, rendered Markdown tables, unrecognized characters, approximate and omitted equations and possible reading-order problems. **Needs review** shows warnings and errors with document names. Alternating column blocks are a cue for manual inspection. These counts describe the extraction and cannot establish scientific accuracy.
+
+The YAML header also distinguishes the following results.
+
+- `existing_ocr_pages` lists exported pages that already had an invisible text layer. `ocr_processed_pages` lists all pages sent to OCR in this run, including any covers subsequently excluded. The two lists can overlap when recognition is forced.
+- `table_regions` counts regions labelled as tables by the layout engine. `markdown_tables` counts tables parsed from the finished Markdown. `tables_repaired` includes tables recovered from aligned text, so the final count can exceed the region count.
+- `text_fallback_pages` and `text_fallback_reasons` identify pages where the layout conversion failed a content check. `symbol_review_pages` flags possible losses or ambiguous signs. `symbols_repaired` counts restored signs and notation fragments.
 
 ## Add a text layer to scanned PDFs
 
@@ -60,6 +66,12 @@ The toolkit renders a temporary image for recognition. Tesseract supplies word p
 ## Markdown and summaries
 
 For these outputs, **Automatic** OCR detects missing or badly damaged text. **All pages** forces recognition on a temporary working copy. **Off** uses only the existing text. The original PDF is never replaced by these three outputs. The **Formatting** tab controls scientific notation, approximate equation transcriptions and page separators. Equations and tables in scans may need manual review.
+
+For scientific papers, start with **Automatic** and enable original page numbers. This preserves usable digital fonts and baselines. **All pages** can lose units, indices and mathematical signs even when recognition produces no unknown characters. To retry an earlier conversion, use the original PDF and a separate output folder.
+
+The toolkit checks each page against its text layer and keeps usable Markdown from both visible and invisible text. It can rebuild a regular table from cell positions, including some borderless tables with numeric columns. Check merged cells, multi-line headers and complex layouts against the PDF.
+
+For an OCR reading such as `25 + 2`, the toolkit checks the printed sign before restoring ±. A digit inside a merged number can only be changed when both the original digital text and the printed sign confirm the measurement. Matching digital notation can restore flattened scripts after forced OCR. An image-only scan has no such reference. Check critical measurements even when no warning appears. These corrections apply to extracted text only.
 
 Local output names include `study.pdf.md`, `study.docx.md`, `study.extracted.md` and `study.pdf.summary.md`. A separate output folder preserves the source folder structure. Folder scans skip generated outputs. Existing Markdown files are skipped unless **Overwrite Markdown files** is selected.
 
