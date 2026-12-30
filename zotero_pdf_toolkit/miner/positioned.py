@@ -101,37 +101,112 @@ def _align(source, target, offsets):
     return [next(stream) if c != "\x00" else None for c in source]
 
 
+def _accent_line(spans):
+    """Return decoded text and positions of consumed, unmapped accent glyphs."""
+    parts, marks = [], []
+    length = 0
+    for span in spans:
+        part = span["text"]
+        if not part.strip():
+            if _UNMAPPED.search(span.get("original", "")):
+                marks.append(length)
+            # MuPDF can insert a space after an overprinted accent even
+            # when the actual base letters touch. Keep genuine spaces.
+            chars = span.get("chars", ())
+            if (any(not c["c"] for c in chars)
+                    and all(not c["c"] or c.get("synthetic") for c in chars)):
+                continue
+        parts.append(part)
+        length += len(part)
+    return "".join(parts), marks
+
+
+def _accent_links(text, lines):
+    """A displaced accent may follow the entire Markdown link, even a long one."""
+    def restore(match):
+        label = match[1]
+        found = []
+        for source, marks in lines:
+            for pos in marks:
+                # Require the accent at this position in the actual PDF.
+                base = sciformat.skeleton(source[pos:pos+1])
+                if len(base) != 1 or base == source[pos]:
+                    continue
+                # An earlier glyph pass may already have fixed the letter.
+                for variant in (source, source[:pos] + base + source[pos+1:]):
+                    start = variant.find(label, max(0, pos - len(label) + 1), pos + len(label))
+                    if start != -1 and variant.count(label) == 1:
+                        found.append(source[start:start+len(label)])
+        if len(found) != 1:
+            return match[0]
+        return "[" + found[0] + match[2]
+
+    return re.sub(r"(?<!!)\[([^\[\]\n]+)(\]\([^\n)]*\))<sup>�</sup>", restore, text)
+
+
 def compose_accents(rows, text):
     """Rejoin a word split by styling around an overprinted accent."""
     if "�" not in text:
         return text
-    words = {}
+    words, lines = {}, []
     for row in rows:
         for line in row:
             if not line.detail:
                 continue
-            spans = line.detail["spans"]
-            if not any(not s["text"].strip() and _UNMAPPED.search(s.get("original", "")) for s in spans):
+            source, marks = _accent_line(line.detail["spans"])
+            lines.append((source, marks))
+            if not marks:
                 continue
-            for word in re.findall(r"[^\W\d_]+", "".join(s["text"] for s in spans)):
+            for word in re.findall(r"[^\W\d_]+", source):
                 key = sciformat.skeleton(word)
                 if key != word:
                     words.setdefault(key, set()).add(word)
     if not words:
         return text
 
+    if "](" in text:
+        text = _accent_links(text, lines)
+    visible = " ".join(source for source, _ in lines)
+    accent = rf"<sup>[{sciformat._ACC}]</sup>"
+    leading_mark = re.compile(rf".<sup>([{sciformat._ACC}])</sup>")
+
     def restore(match):
-        key = sciformat.skeleton(re.sub(r"[�* ]", "", match[1]))
-        options = words.get(key, ())
-        if len(options) == 1:
-            return next(iter(options)) + (match[2] if match.lastindex == 2 else "")
+        # A leading letter can already be composed while its spacing
+        # accent remains in a separate superscript. Require both to agree.
+        value = match[1]
+        initial = ""
+        mark = leading_mark.match(value)
+        if mark:
+            initial = sciformat.compose(sciformat.skeleton(value[0]), sciformat.SPACING_ACCENTS[mark[1]])
+            if not initial or value[0] not in (initial, sciformat.skeleton(initial)):
+                return match[0]
+            value = initial + value[mark.end():]
+
+        def lookup(part):
+            key = sciformat.skeleton(re.sub(r"[�* ]", "", part))
+            options = words.get(key, ())
+            if len(options) == 1:
+                word = next(iter(options))
+                if word.startswith(initial):
+                    return word
+
+        word = lookup(value)
+        if word:
+            return word + (match[2] if match.lastindex == 2 else "")
+        # A bold, accented final letter can be followed by the next
+        # word. Verify that boundary explicitly in the source text.
+        split = re.fullmatch(r"(.+\*\*)( +[^\W\d_]+)", value)
+        if split:
+            candidate = lookup(split[1])
+            if candidate and candidate + " " + split[2].lstrip() in visible:
+                return candidate + split[2]
         return match[0]
 
     # Accept only exact words for which this very region has a single
     # composed spelling. Keep punctuation outside the word.
     letter = r"[^\W\d_]"
-    text = re.sub(rf"({letter}+(?:� *\*\*{letter}\*\*(?: *{letter}+)?)+" + r")", restore, text)
-    return re.sub(r"([^\W\d_]+)([,.;]?|\]\([^\n)]*\))(?:<sup>�</sup>|�(?!\w))", restore, text)
+    text = re.sub(rf"((?:{letter}{accent} *)?{letter}+(?:� *\*\*{letter}\*\*(?: *{letter}+)?)+)", restore, text)
+    return re.sub(r"([^\W\d_]+)([,.;]?)(?:<sup>�</sup>|�(?!\w))", restore, text)
 
 
 def transfer(rows, original, fonts):

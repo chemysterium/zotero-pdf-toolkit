@@ -80,6 +80,7 @@ class Result:
     table_repairs: int = 0
     symbol_repairs: int = 0
     symbol_warnings: list[int] = field(default_factory=list)
+    reread_cells: dict[int, int] = field(default_factory=dict)
 
     def page_info(self) -> dict:
         return {
@@ -95,6 +96,7 @@ class Result:
             "table_regions": self.table_regions,
             "markdown_tables": self.tables,
             "tables_repaired": self.table_repairs,
+            "ocr_cells_corrected": self.reread_cells,
             "symbols_repaired": self.symbol_repairs,
             "symbol_review_pages": self.symbol_warnings,
             "zotero_metadata_check": self.article.status,
@@ -110,6 +112,7 @@ def pdf_to_markdown(
     equation_mode: str = "warn",
     article: Analysis | None = None,
     ocr_sources: dict[int, OcrSource] | None = None,
+    scan_language: str | None = None,
 ) -> Result:
     import pymupdf
     import pymupdf4llm
@@ -148,6 +151,7 @@ def pdf_to_markdown(
         page_count = doc.page_count
         processed = ocr_sources or {}
         existing_pages = []
+        reread_cells = {}
         invisible_pages = []
         fallback_reasons = {}
         column_warnings = []
@@ -184,7 +188,10 @@ def pdf_to_markdown(
             if recovery.boxes:
                 edits = [e for e in edits if not any(layout._contains(b, e.point) for b in recovery.boxes)]
                 glyph_edits = [e for e in glyph_edits if not any(layout._contains(b, e.point) for b in recovery.boxes)]
-            located = layout.localize(page, chunk, recovery.text, edits, glyph_edits, hints.raw_symbol_fonts)
+            located = layout.localize(
+                page, chunk, recovery.text, edits, glyph_edits, hints.raw_symbol_fonts,
+                scan_language=scan_language if invisible and not source else None,
+            )
             # For verified regions compare like with like: the raw PDF has
             # neither the script tags nor the decoded Symbol-font characters.
             text = located.restore(located.text, raw=True)
@@ -217,6 +224,8 @@ def pdf_to_markdown(
             else:
                 text = located.text
                 table_repairs += located.repairs
+                if located.reread_cells:
+                    reread_cells[number] = located.reread_cells
                 applied += len(edits) - len(located.remaining)
                 edits = located.remaining
                 applied += len(glyph_edits) - len(located.glyphs)
@@ -285,6 +294,7 @@ def pdf_to_markdown(
         article=article,
         table_regions=table_regions,
         table_repairs=table_repairs,
+        reread_cells=reread_cells,
         tables=quality.table_count(body),
         column_warnings=column_warnings,
         textless_pages=hints.textless_pages,

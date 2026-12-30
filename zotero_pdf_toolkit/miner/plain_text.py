@@ -71,11 +71,26 @@ def _column_order(lines, width):
     return lines
 
 
+def _short_mark(a, b):
+    """A dash can have a tiny ink box but the same baseline as its row."""
+    if not a.detail or not b.detail:
+        return False
+    small, other = sorted((a, b), key=lambda c: c.height)
+    if small.height > .6 * other.height:
+        return False
+    spans = small.detail["spans"]
+    if len(spans) != 1 or spans[0]["text"].strip() not in ("-", "−", "–", "—"):
+        return False
+    body = max(other.detail["spans"], key=lambda s: s["size"])
+    return abs(spans[0]["origin"][1] - body["origin"][1]) <= .1 * body["size"]
+
+
 def page_rows(lines):
     """Keep side-by-side cells in x order despite small OCR baseline offsets."""
     row = []
     for line in sorted(lines, key=lambda line: line.y):
-        if row and line.y - row[0].y >= .4 * min(row[0].height, line.height):
+        if (row and line.y - row[0].y >= .4 * min(row[0].height, line.height)
+                and not _short_mark(row[0], line)):
             yield sorted(row, key=lambda cell: cell.left)
             row = []
         row.append(line)

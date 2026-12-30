@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from markdown_it import MarkdownIt
 
-from . import advent, pdf_hints, positioned, sciformat
+from . import advent, pdf_hints, positioned, rotated, sciformat, side_caption
 from .plain_text import page_lines, page_rows, plain_page_text
 
 
@@ -69,13 +69,18 @@ def _join_scripts(lines):
             for i, prev in enumerate(joined):
                 if not prev.detail or line.left - prev.right > 1.5:
                     continue
+                # When a subscript is printed below a charge the two
+                # may share the same starting x coordinate.
+                prior = prev.detail["spans"][-1]
+                overlaps = abs(first["origin"][0] - prior["origin"][0]) <= 1.5
                 if line.left < prev.right - 1:
                     if prev.top < line.bottom and prev.bottom > line.top:
                         stacked = _stacked(prev, line)
                         if stacked:
                             joined[i] = stacked
                             break
-                    continue
+                    if not overlaps:
+                        continue
                 spans = prev.detail["spans"]
                 base = max(spans, key=lambda s: s["size"])
                 last = spans[-1]
@@ -144,10 +149,21 @@ def plain_with_notation(page, boxes, fonts):
 def _render(line, fonts):
     if not line.detail:
         return line.text
-    value = pdf_hints.format_line(line.detail, fonts).strip()
+    parts = pdf_hints.formatted_spans(line.detail, fonts)
+    spans = line.detail["spans"]
+    # A raised full-size period in a bracketed unit is a multiplication
+    # dot. A true decimal point sits on the baseline and stays untouched.
+    if "[" in line.text and "]" in line.text and "." in line.text:
+        body = pdf_hints._body_span(spans)
+        for i, span in enumerate(spans):
+            if (span["text"].strip() == "." and parts[i].strip() == "." and 0 < i < len(parts)-1
+                    and span["size"] >= .95 * body["size"] > 0
+                    and .12 <= (pdf_hints._baseline(body) - pdf_hints._baseline(span)) / body["size"] <= .35
+                    and spans[i+1]["text"].lstrip()[:1].isalpha()):
+                parts[i] = parts[i].replace(".", "·")
+    value = "".join(parts).strip()
     # Keep whole-cell emphasis without splitting a molecule into fragments
     # such as _H_2_O_ that leave literal underscores in Markdown readers.
-    spans = line.detail["spans"]
     size = max(s["size"] for s in spans)
     flags = [s["flags"] for s in spans if s["size"] > size * pdf_hints.SCRIPT_SIZE_RATIO and s["text"].strip()]
     if flags and all(f & 16 for f in flags):
@@ -356,6 +372,10 @@ def _prose_table(parsed, rows, fonts):
 def _table(rows, original, labelled, caption, fonts):
     if len(rows) < 2:
         return None
+    if labelled:
+        separated = side_caption.recover(rows, original, fonts)
+        if separated:
+            return separated
     parsed = _parsed_grid(original) if labelled else []
     prose = _prose_table(parsed, rows, fonts)
     if prose and len(parsed[0]) == 1:
@@ -430,6 +450,87 @@ def _table(rows, original, labelled, caption, fonts):
 
 
 _BAD_CODE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ue000-\uf8ff]")
+
+
+def _keeps_scripts(old, new):
+    """Compare tag positions, even if a publisher encodes a charge as a digit."""
+    if not _scripts(old) - _scripts(new):
+        return True
+    if any(ch in sciformat.SUP_CHARS + sciformat.SUB_CHARS for ch in old):
+        return False
+    _, before = positioned._target(old)
+    _, after = positioned._target(new)
+    return len(before) == len(after) and all(
+        not a or a == b or (old[i] == "." and new[j] == "·")
+        for (i, a), (j, b) in zip(before, after)
+    )
+
+
+def _local_cells(rows, original, current, fonts):
+    """Repair individual cells when the complete table could not be rebuilt."""
+    parsed = _parsed_grid(original)
+    if not parsed or not rows or len(parsed[0]) < 2:
+        return current
+    result = _parsed_grid(current)
+    if list(map(len, parsed)) != list(map(len, result)):
+        return current
+    changed = False
+    width = len(parsed[0])
+
+    def raw(c):
+        return _flat(_BAD_CODE.sub("�", c.text))
+
+    # A complete row with identical raw text in every cell establishes
+    # correspondence even when another row has an ambiguous footnote.
+    if len(rows) == len(parsed):
+        for physical, source, out in zip(rows, parsed, result):
+            if len(physical) != width or list(map(raw, physical)) != list(map(_flat, source)):
+                continue
+            for j, (c, old) in enumerate(zip(physical, source)):
+                if not c.detail or re.search(r"\]\(|<br|\x60|\\\|", old):
+                    continue
+                new = _render(c, fonts)
+                if (_visible(new) != _visible(out[j]) and _keeps_scripts(old, new)
+                        and (_scripts(new) or any(s.get("original", s["text"]) != s["text"]
+                                                  for s in c.detail["spans"]))):
+                    out[j] = new
+                    changed = True
+
+    # A spanning title is sometimes cut into two or more unrelated
+    # fragments. Only join an exact, unique PDF line in the header.
+    header = parsed[0]
+    candidates = [c for r in rows[:2] for c in r]
+    counts = Counter(raw(c) for c in candidates)
+    for cell in candidates:
+        key = raw(cell)
+        if not key or counts[key] != 1 or not any(ch.isalpha() for ch in key):
+            continue
+        runs = []
+        for start in range(width):
+            token = ""
+            for end in range(start, width):
+                part = header[end]
+                if not part or re.search(r"\]\(|\x60|\\\|", part):
+                    break
+                token += _flat(part)
+                if not key.startswith(token):
+                    break
+                if key == token:
+                    runs.append((start, end))
+                    break
+        if len(runs) != 1:
+            continue
+        start, end = runs[0]
+        old = "".join(header[start:end+1])
+        if start == end and "<br" not in old:
+            continue
+        if end > start and (cell not in rows[0] or len(rows[0]) >= width):
+            continue
+        new = _render(cell, fonts)
+        if _keeps_scripts(old, new) and _visible(new):
+            result[0][start:end+1] = [new] + [""] * (end-start)
+            changed = True
+    return _markdown_grid(result) if changed else current
 
 
 def _stacked_paragraph(rows, original, formatted):
@@ -512,6 +613,7 @@ class LocalLayout:
     repairs: int = 0
     regions: dict = field(default_factory=dict)
     glyphs: list = field(default_factory=list)
+    reread_cells: int = 0
 
     def restore(self, text, *, raw=False):
         for token, (formatted, source) in self.regions.items():
@@ -519,7 +621,7 @@ class LocalLayout:
         return text
 
 
-def localize(page, chunk, markdown, edits=(), glyphs=(), fonts=None):
+def localize(page, chunk, markdown, edits=(), glyphs=(), fonts=None, *, scan_language=None):
     """Reconstruct only regions verified against the underlying text layer."""
     result = LocalLayout(markdown, list(edits), glyphs=list(glyphs))
     fonts = fonts or set()
@@ -551,26 +653,39 @@ def localize(page, chunk, markdown, edits=(), glyphs=(), fonts=None):
         rows = _join_scripts(inside)
         corrected = _stacked_markup(rows, original)
         previous = source[:start].rstrip().split("\n")[-1].lstrip("#* ")
-        value = None
-        if kind in ("table", "text"):
+        value = rotated.recover(page, inside, original, fonts) if kind == "table" else None
+        if value is None and kind in ("table", "text"):
             value = _table(rows, original, kind == "table", bool(_CAPTION.match(previous)), fonts)
+        table_region = kind == "table" or value is not None
         if value is not None:
             if value != original:
                 value = "\n\n" + value + "\n\n"
-                result.repairs += 1
         elif local and kind not in ("table", "list-item"):
             value = _paragraph(rows, original, fonts)
         reference = "\n".join(l.text for l in inside)
-        if value is None and local:
+        if value is None and (local or kind == "table"):
             value = positioned.transfer(rows, corrected, fonts) or corrected
             value = positioned.compose_accents(rows, value)
+            if kind == "table":
+                value = _local_cells(rows, original, value, fonts)
             if value == original:
                 value = None
             # A caption can share its Markdown slice with a nearby paragraph.
             # Only the anchored spans were rewritten. Verify the whole slice.
             reference = original
+        if kind == "table" and scan_language:
+            from . import scan_cells
+
+            grid = _parsed_grid(value or original)
+            if grid:
+                reread = scan_cells.repair(page, bbox, grid, language=scan_language)
+                if reread != grid:
+                    result.reread_cells += sum(a != b for r, s in zip(grid, reread) for a, b in zip(r, s))
+                    value = "\n\n" + _markdown_grid(reread) + "\n\n"
         if value is None:
             continue
+        if value != original and table_region:
+            result.repairs += 1
         token = "ZOTEROLAYOUT" + uuid4().hex.upper()
         result.regions[token] = (value, reference)
         result.text = result.text[:pos] + token + result.text[pos+len(original):]

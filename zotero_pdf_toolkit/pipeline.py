@@ -353,9 +353,13 @@ class Batch:
                 converted, scripts=args.scripts, equation_mode=args.equations,
                 page_separators=args.page_separators, guess_glyphs=args.guess_glyphs,
                 keep_figure_text=args.keep_figure_text, article=analysis, ocr_sources=sources,
+                scan_language=args.ocr_lang if args.ocr != "off" else None,
             )
         if result.existing_ocr_pages:
             log(f"  Pre-existing invisible text on PDF page(s) {', '.join(map(str, result.existing_ocr_pages))}.")
+        for number, count in result.reread_cells.items():
+            log(f"  Tesseract corrected {count} numeric table cell(s) on PDF page {number}. "
+                "Check these measurements against the scan.")
         if result.textless_pages:
             log(f"  Warning: no text on pages {', '.join(map(str, result.textless_pages))}.")
         for reason in dict.fromkeys(result.fallback_reasons.values()):

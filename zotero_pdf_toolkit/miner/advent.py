@@ -106,13 +106,16 @@ _TEX_FAMILY = [
 ]
 
 
-def family_of(font: str) -> str | None:
-    if font in FAMILIES:
-        return FAMILIES[font]
+def _advent_name(font: str) -> str:
     # A PDF can subset an already subsetted font. In that case the inner
     # six-letter tag sometimes survives as part of the PostScript name.
-    if re.fullmatch(r"[A-Z][a-z]{5}Adv.+", font):
-        return FAMILIES.get(font[6:])
+    return re.sub(r"^[A-Z][a-z]{5}(?=Adv)", "", font)
+
+
+def family_of(font: str) -> str | None:
+    name = _advent_name(font)
+    if name in FAMILIES:
+        return FAMILIES[name]
     for pattern, family in _TEX_FAMILY:
         if pattern.match(font):
             return family
@@ -197,10 +200,13 @@ PI_FONTS: dict[str, dict[str, str]] = {
 # Unicode font must survive, even when the name matches this Pi subset.
 UNMAPPED_FONTS = {"AdvPS48994E": {"^": "±"}}
 
-# Verified from ionic charges, ranges and pK equations in an older Elsevier
-# article. Match glyph names, not byte positions: PDFs can re-encode a font.
+# Match verified glyph names within a font, not byte positions: PDFs can
+# re-encode a font. For example, C144 in this text face is a real fraction,
+# whereas in some math faces an extracted quarter stands for an equals sign.
 FONT_GLYPH_NAMES = {
     "AdvBMa1": {"C28": "−", "C27": "+", "C1": "–", "C30": "="},
+    "AdvPS_TINR": {"C144": "¼"},
+    "AdvMT_RM": {"C22": "¯"},
 }
 
 _CNAME = re.compile(r"^C(\d{1,3})$")
@@ -275,6 +281,16 @@ def _differences(doc, font_xref: int) -> dict[int, str]:
     return names
 
 
+def _read_cff(buf: bytes):
+    import io
+
+    from fontTools.cffLib import CFFFontSet
+
+    cff = CFFFontSet()
+    cff.decompile(io.BytesIO(buf), None)
+    return cff[cff.fontNames[0]]
+
+
 def _builtin_names(doc, font_xref: int) -> dict[int, str]:
     """Character code -> glyph name from the embedded font's own encoding.
 
@@ -291,22 +307,42 @@ def _builtin_names(doc, font_xref: int) -> dict[int, str]:
         return {}
     if ext == "cff":
         try:
-            import io
-
-            from fontTools.cffLib import CFFFontSet
-        except ImportError:
-            return {}
-        try:
-            cff = CFFFontSet()
-            cff.decompile(io.BytesIO(buf), None)
-            encoding = cff[cff.fontNames[0]].Encoding
-        except Exception:  # damaged or unusual font programs
+            encoding = _read_cff(buf).Encoding
+        except Exception:  # missing fontTools, damaged or unusual font programs
             return {}
         if isinstance(encoding, str):  # "StandardEncoding": nothing to learn
             return {}
         return {code: name for code, name in enumerate(encoding) if name != ".notdef"}
     head = buf[:20000].decode("latin-1")
     return {int(code): name for code, name in re.findall(r"dup (\d+) /(\S+) put", head)}
+
+
+def _one_draws_plus(doc, xref: int) -> bool:
+    """Some Pi subsets name a plus 'one' and map it to Unicode digit 1."""
+    if _differences(doc, xref).get(49) != "one":
+        return False
+    try:
+        from fontTools.pens.recordingPen import RecordingPen
+
+        _, ext, _, buf = doc.extract_font(xref)
+        if ext != "cff" or not buf:
+            return False
+        pen = RecordingPen()
+        _read_cff(buf).CharStrings["one"].draw(pen)
+    except Exception:  # Never change a digit without a verifiable outline.
+        return False
+    # A single closed, rectilinear cross. The four corners of the
+    # bounding box are the only missing points on the 4-by-4 grid.
+    if [op for op, _ in pen.value] != ["moveTo"] + ["lineTo"] * 11 + ["closePath"]:
+        return False
+    points = [args[0] for _, args in pen.value[:-1]]
+    xs, ys = (sorted(set(coords)) for coords in zip(*points))
+    if len(xs) != 4 or len(ys) != 4:
+        return False
+    cross = {(x, y) for x in xs for y in ys if x in xs[1:3] or y in ys[1:3]}
+    return set(points) == cross and all(
+        x == u or y == v for (x, y), (u, v) in zip(points, points[1:] + points[:1])
+    )
 
 
 def _undecoded(ch: str) -> bool:
@@ -327,6 +363,13 @@ class PageDecoder:
             name = basefont.split("+")[-1]
             if name in self.tables:
                 continue
+            if _advent_name(name) == "AdvPS7DED":
+                key = (xref, "one_draws_plus")
+                if key not in cache:
+                    cache[key] = _one_draws_plus(doc, xref)
+                if cache[key]:
+                    self.tables[name] = ({"1": "+"}, False)
+                    continue
             family = family_of(name)
             # TeX_CM_Maths_Symbols also exists as a correctly mapped
             # Unicode subset. Only interpret the legacy CFF encoding when
@@ -358,7 +401,7 @@ class PageDecoder:
         if xref in cache:
             return cache[xref]
         table: dict[str, str] = {}
-        known_names = FONT_GLYPH_NAMES.get(font, {})
+        known_names = FONT_GLYPH_NAMES.get(_advent_name(font or ""), {})
         names = _differences(doc, xref)
         if not names and not family:
             # Only names that say something are used from the font program

@@ -357,6 +357,10 @@ def _fix_line_glyphs(line: dict, hints: PdfHints, decoder: advent.PageDecoder) -
             advent_changed = True
             if ch in RESIDUAL_CANDIDATES:
                 hints.residual.setdefault(ch, Counter())[decoded] += 1
+            if decoded in RESIDUAL_CANDIDATES:
+                # Do not let optional document-wide guessing overwrite a
+                # verified fraction when another font uses it for an operator.
+                hints.residual.setdefault(decoded, Counter())[decoded] += 1
             if decoded in SPACING_ACCENTS:
                 hints.accent_chars.add(ch)
             elif len(ch) == 1 and ord(ch) < 32:
@@ -364,6 +368,9 @@ def _fix_line_glyphs(line: dict, hints: PdfHints, decoder: advent.PageDecoder) -
         if c["c"] in SPACING_ACCENTS:
             j = _overlapped_letter(chars, i)
             composed = compose(chars[j]["c"], SPACING_ACCENTS[c["c"]]) if j is not None else None
+            if composed is None and j is not None and c["c"] == "¯":
+                # Most mathematical variables have no precomposed macron.
+                composed = chars[j]["c"] + SPACING_ACCENTS["¯"]
             if composed:
                 chars[j]["c"] = composed
                 c["c"] = ""

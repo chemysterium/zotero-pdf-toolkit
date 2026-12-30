@@ -82,6 +82,40 @@ class PositionedNotationTests(unittest.TestCase):
         self.assertEqual(positioned.compose_accents(rows, "Safe,<sup>�</sup>"), "Safe,<sup>�</sup>")
         self.assertEqual(positioned.compose_accents([], "Cafe�"), "Cafe�")
 
+    def test_accent_moved_after_link_only_changes_the_label(self):
+        rows = [[line(span("Un caf"), span("", original="\x01"), span("é noir,", original="e noir,"))]]
+        for label in ("Un cafe noir,", "Un café noir,"):
+            md = f"[{label}](https://example.org/cafe)<sup>�</sup>"
+            self.assertEqual(positioned.compose_accents(rows, md), "[Un café noir,](https://example.org/cafe)")
+        for md in ("[Un cafe blanc](#a)<sup>�</sup>", "[noir,](#a)<sup>�</sup>",
+                   "[Un cafe noir,](#a)<sup>2</sup>", "![Un cafe noir,](#a)<sup>�</sup>"):
+            self.assertEqual(positioned.compose_accents(rows, md), md)
+        repeated = "[Un cafe noir,](#a)<sup>�</sup>"
+        self.assertEqual(positioned.compose_accents(rows + rows, repeated), repeated)
+
+    def test_bold_final_accent_followed_by_an_independent_word(self):
+        rows = [[line(span("Caf"), span("", original="\x01"), span("é noir", original="e noir"))]]
+        self.assertEqual(positioned.compose_accents(rows, "Caf� **e** noir"), "Café noir")
+        for text in ("Caf� **e** teria", "Caf� **e**|noir", "Caf� **e**ria"):
+            result = positioned.compose_accents(rows, text)
+            self.assertEqual(result, "Café|noir" if "|" in text else text)
+
+    def test_opening_caron_and_bold_letter_rejoin_only_with_pdf_evidence(self):
+        gap = span(" ", original="ˇ ")
+        gap["chars"] = [{"c": ""}, {"c": " ", "synthetic": True}]
+        rows = [[line(span("Š", original="S"), gap, span("ed"), span("", original="\x02"),
+                      span("á vrstva", original="a vrstva"))]]
+        raw = "Š<sup>ˇ</sup> ed� **a** vrstva"
+        self.assertEqual(positioned.compose_accents(rows, raw), "Šedá vrstva")
+        wrong = raw.replace("ˇ", "´")
+        self.assertEqual(positioned.compose_accents(rows, wrong), wrong)
+        gap["chars"][1]["synthetic"] = False
+        self.assertEqual(positioned.compose_accents(rows, raw), raw)
+
+    def test_ambiguous_accent_spelling_remains_unresolved(self):
+        rows = [[line(span("m"), span("", original="\x01"), span("á má mà"))]]
+        self.assertEqual(positioned.compose_accents(rows, "m� **a**"), "m� **a**")
+
     def test_hidden_formula_is_recovered_once_or_omitted_on_request(self):
         text = "<!-- Start of picture text -->a = ^2<!-- End of picture text -->"
         box = {"class": "formula", "pos": (0, len(text)), "bbox": (1, 2, 50, 20)}
