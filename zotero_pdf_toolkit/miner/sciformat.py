@@ -45,6 +45,10 @@ _SCRIPT_TAG = re.compile(r"<(sup|sub)>(.*?)</\1>", re.DOTALL)
 
 def _merge_adjacent_tags(text: str) -> str:
     """"<sup>2</sup><sup>+</sup>" -> "<sup>2+</sup>", and trim inner spaces."""
+    # Bold / italic spans sometimes sit inside the script, e.g.
+    # <sup>**2**</sup> in a bold units heading.
+    text = re.sub(r"<(sup|sub)>\s*(\*\*|__|\*|_)([^\s*_<>]+)\2\s*</\1>",
+                  r"<\1>\3</\1>", text)
     text = re.sub(r"</(sup|sub)>\s*<\1>", "", text)
     text = re.sub(r"<(sup|sub)>\s+", r"<\1>", text)
     text = re.sub(r"\s+</(sup|sub)>", r"</\1>", text)
@@ -339,12 +343,17 @@ _SPACED_HEADINGS = {
 }
 
 _FIGURE_TEXT = re.compile(
-    r"<!-- Start of picture text -->.*?<!-- End of picture text -->\n?", re.DOTALL
+    r"<!-- Start of picture text -->(.*?)<!-- End of picture text -->\n?", re.DOTALL
 )
 
 
-def without_figure_text(text: str) -> str:
-    return _FIGURE_TEXT.sub("", text)
+def without_figure_text(text: str, *, keep_symbols: bool = False) -> str:
+    def replace(match):
+        body = match[1].strip()
+        if keep_symbols and re.search(r"[±µΩ\u0370-\u03ff\u1f00-\u1fff]", body):
+            return "\n\n" + body + "\n\n"
+        return ""
+    return _FIGURE_TEXT.sub(replace, text)
 
 
 def fix_spacing(text: str) -> str:
@@ -399,7 +408,7 @@ def postprocess(
     for lig, plain in _LIGATURES.items():
         text = text.replace(lig, plain)
     if not keep_figure_text:
-        text = without_figure_text(text)
+        text = without_figure_text(text, keep_symbols=True)
     text = fix_accents(text, accent_words)
     if extra_accents and accent_words:
         text = fix_moved_accents(text, accent_words, extra_accents)

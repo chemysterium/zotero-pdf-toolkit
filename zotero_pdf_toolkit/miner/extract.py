@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import equations, pdf_hints, quality, sciformat
+from . import equations, layout, pdf_hints, quality, sciformat
 from .plain_text import plain_page_text as _plain_page_text
 from .uncertainty import restore_uncertainty
 from ..article import Analysis
@@ -47,6 +47,10 @@ def original_layer(page, text: str, reliable: bool) -> OcrSource:
         return OcrSource(text, invisible)
     number = page.number
     hints = pdf_hints.collect_hints(page.parent, [number])
+    if hints.edits[number] or hints.glyph_edits[number]:
+        positioned = layout.plain_with_notation(page, (), hints.raw_symbol_fonts)
+        if positioned:
+            return OcrSource(sciformat.convert_scripts(positioned), invisible, reliable=True)
     text, _ = pdf_hints.apply_edits(text, hints.glyph_edits[number], in_tags=True)
     text, _ = pdf_hints.apply_edits(text, hints.edits[number])
     return OcrSource(sciformat.convert_scripts(text), invisible, reliable=True)
@@ -173,21 +177,50 @@ def pdf_to_markdown(
             regions = [b for b in boxes if b.get("class") == "table"]
             table_regions += len(regions)
             recovery = equations.recover_formulas(page, chunk, hints.raw_symbol_fonts, equation_mode)
-            text, repairs = quality.repair_tables(page, chunk, recovery.text)
+            edits = hints.edits.get(index, [])
+            glyph_edits = hints.glyph_edits.get(index, [])
+            # A recovered formula has its own positional transcription.
+            # Its hints must never bind to a matching number in the prose.
+            if recovery.boxes:
+                edits = [e for e in edits if not any(layout._contains(b, e.point) for b in recovery.boxes)]
+                glyph_edits = [e for e in glyph_edits if not any(layout._contains(b, e.point) for b in recovery.boxes)]
+            located = layout.localize(page, chunk, recovery.text, edits, glyph_edits, hints.raw_symbol_fonts)
+            # For verified regions compare like with like: the raw PDF has
+            # neither the script tags nor the decoded Symbol-font characters.
+            text = located.restore(located.text, raw=True)
             # When no table coordinates are available we can still check
             # reading order against a single sequence of table cells.
             check_order = bool(regions) and not any(b.get("bbox") and b.get("pos") for b in regions)
             # Some scans are classified as one large figure. Assess what
             # would actually remain after removing figure captions.
-            candidate = sciformat.without_figure_text(text) if invisible and not keep_figure_text else text
-            for token, excerpt in recovery.excerpts.items():
-                candidate = candidate.replace(token, excerpt)
+            keep_page_figures = keep_figure_text
+            candidate = sciformat.without_figure_text(text) if invisible and not keep_page_figures else text
+            candidate = recovery.for_comparison(candidate)
             reason = quality.fallback_reason(raw, candidate, check_order=check_order) if raw else ""
+            if (reason and invisible and regions and not keep_page_figures
+                    and quality.table_count(located.restore(located.text))):
+                # OCR layouts may put an entire column next to the table
+                # inside a picture. Preserve it if that restores coverage.
+                complete = recovery.for_comparison(text)
+                if not quality.fallback_reason(raw, complete, check_order=check_order):
+                    keep_page_figures = True
+                    reason = ""
             if reason:
-                text = _plain_page_text(page, boxes) or raw
+                positioned = ""
+                if edits or glyph_edits:
+                    positioned = layout.plain_with_notation(page, boxes, hints.raw_symbol_fonts)
+                if positioned:
+                    applied += len(edits) + len(glyph_edits)
+                    edits, glyph_edits = [], []
+                text = positioned or _plain_page_text(page, boxes) or raw
                 fallback_reasons[number] = reason
             else:
-                table_repairs += repairs
+                text = located.text
+                table_repairs += located.repairs
+                applied += len(edits) - len(located.remaining)
+                edits = located.remaining
+                applied += len(glyph_edits) - len(located.glyphs)
+                glyph_edits = located.glyphs
                 recovered_formulas += recovery.recovered
                 omitted_formulas += recovery.omitted
                 if recovery.omitted:
@@ -195,8 +228,10 @@ def pdf_to_markdown(
                 if _interleaved_columns(boxes, page.rect.width):
                     column_warnings.append(number)
 
-            text, glyphs = pdf_hints.apply_edits(text, hints.glyph_edits.get(index, []), in_tags=True)
-            text, placed = pdf_hints.apply_edits(text, hints.edits.get(index, []))
+            text, glyphs = pdf_hints.apply_edits(text, glyph_edits, in_tags=True)
+            text, placed = pdf_hints.apply_edits(text, edits)
+            if not reason:
+                text = located.restore(text)
             applied += glyphs + placed
             for ch, decoded in residual.items():
                 text = text.replace(ch, decoded)
@@ -209,10 +244,14 @@ def pdf_to_markdown(
                 text, restored = quality.restore_notation(reference, text)
                 symbol_repairs += restored
             text = _UNKNOWN_GLYPH.sub("\ufffd", text)
+            if keep_page_figures and not keep_figure_text:
+                # The recovered column belongs to the article. Drop the
+                # layout engine's wrapper, retaining the text inside.
+                text = sciformat._FIGURE_TEXT.sub(lambda m: "\n\n" + m[1].strip() + "\n\n", text)
             text = sciformat.postprocess(
                 text, accent_words=hints.accent_words,
                 extra_accents={"�" if ord(ch) < 32 else ch for ch in hints.accent_chars},
-                scripts=scripts, keep_figure_text=keep_figure_text,
+                scripts=scripts, keep_figure_text=keep_page_figures,
                 fffd_guess=hints.fffd_guess(), guess_glyphs=guess_glyphs,
             )
             if not reason:

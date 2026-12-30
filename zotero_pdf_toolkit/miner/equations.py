@@ -23,6 +23,13 @@ class FormulaRecovery:
     excerpts: dict[str, str] = field(default_factory=dict)
     recovered: int = 0
     omitted: int = 0
+    sources: dict[str, str] = field(default_factory=dict)
+    boxes: list = field(default_factory=list)
+
+    def for_comparison(self, markdown: str) -> str:
+        for token, source in self.sources.items():
+            markdown = markdown.replace(token, source)
+        return markdown
 
 
 def formula_text(page, bbox, raw_symbol_fonts: set[str], font_cache: dict | None = None) -> str:
@@ -46,18 +53,8 @@ def formula_text(page, bbox, raw_symbol_fonts: set[str], font_cache: dict | None
     lines = []
     for block in raw.get("blocks", []):
         for line in block.get("lines", []):
-            for span in line["spans"]:
-                for char in span.get("chars", []):
-                    char["_font"] = span["font"]
-            pdf_hints._fix_line_glyphs(line, hints, decoder)
-            for span in line["spans"]:
-                span["text"] = "".join(char["c"] for char in span.get("chars", []))
-            edits = pdf_hints._line_edits(line, hints)
-            for edit, font in hints.pending_symbols:
-                edit.replacement = pdf_hints._symbol_text(edit.target, font in hints.raw_symbol_fonts)
-            hints.pending_symbols.clear()
-            text = "".join(span["text"] for span in line["spans"])
-            text, _ = pdf_hints.apply_edits(text, edits)
+            pdf_hints.decode_line(line, hints, decoder)
+            text = pdf_hints.format_line(line, hints.raw_symbol_fonts)
             text = sciformat.fix_degrees(sciformat.convert_scripts(text))
             if text.strip():
                 lines.append(text.rstrip())
@@ -72,7 +69,7 @@ def _excerpt(text: str) -> str:
 
 
 def recover_formulas(page, chunk: dict, raw_symbol_fonts: set[str], mode: str) -> FormulaRecovery:
-    """Use layout offsets to replace only empty formula regions in situ."""
+    """Recover omitted formulas, including those marked for picture removal."""
     result = FormulaRecovery(chunk.get("text") or "")
     replacements = []
     font_cache = {}
@@ -89,20 +86,31 @@ def recover_formulas(page, chunk: dict, raw_symbol_fonts: set[str], mode: str) -
             continue
         start, end = position
         previous_end = end
-        if result.text[start:end].strip():
+        existing = result.text[start:end].strip()
+        hidden = sciformat._FIGURE_TEXT.fullmatch(existing)
+        if existing and not hidden:
             continue  # A converter that already emitted text or an image needs no fallback.
         if mode != "text":
+            if hidden:
+                replacements.append((start, end, "\n\n"))
             result.omitted += 1
             continue
         try:
             text = formula_text(page, box.get("bbox", ()), raw_symbol_fonts, font_cache)
         except (ValueError, TypeError, RuntimeError):
             text = ""
+        if not text.strip() and hidden:
+            text = hidden.group(1).strip()
         if not text.strip():
             result.omitted += 1
             continue
         token = "ZOTEROPDFFORMULA" + uuid4().hex.upper()
         result.excerpts[token] = _excerpt(text)
+        # Compare the same encoding as the surrounding layout. Decoding
+        # a legacy minus sign can otherwise look like a lost numeral.
+        result.sources[token] = hidden.group(1) if hidden else text
+        if box.get("bbox"):
+            result.boxes.append(box["bbox"])
         replacements.append((start, end, token))
         result.recovered += 1
     for start, end, token in reversed(replacements):

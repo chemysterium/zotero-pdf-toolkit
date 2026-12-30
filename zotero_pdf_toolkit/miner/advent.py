@@ -109,6 +109,10 @@ _TEX_FAMILY = [
 def family_of(font: str) -> str | None:
     if font in FAMILIES:
         return FAMILIES[font]
+    # A PDF can subset an already subsetted font. In that case the inner
+    # six-letter tag sometimes survives as part of the PostScript name.
+    if re.fullmatch(r"[A-Z][a-z]{5}Adv.+", font):
+        return FAMILIES.get(font[6:])
     for pattern, family in _TEX_FAMILY:
         if pattern.match(font):
             return family
@@ -188,6 +192,10 @@ PI_FONTS: dict[str, dict[str, str]] = {
     "AdvBM13": _pairs("maDS", "μαΔΣ"),
     "AdvGRTU": _pairs("map", "μαπ"),
 }
+
+# Literal codes in fonts without a ToUnicode map. A real caret in a named
+# Unicode font must survive, even when the name matches this Pi subset.
+UNMAPPED_FONTS = {"AdvPS48994E": {"^": "±"}}
 
 # Verified from ionic charges, ranges and pK equations in an older Elsevier
 # article. Match glyph names, not byte positions: PDFs can re-encode a font.
@@ -320,7 +328,19 @@ class PageDecoder:
             if name in self.tables:
                 continue
             family = family_of(name)
+            # TeX_CM_Maths_Symbols also exists as a correctly mapped
+            # Unicode subset. Only interpret the legacy CFF encoding when
+            # its built-in glyph names identify the Computer Modern slots.
+            if name == "TeX_CM_Maths_Symbols":
+                key = (xref, "cmsy")
+                if key not in cache:
+                    names = _builtin_names(doc, xref)
+                    cache[key] = all(names.get(i) == f"C{i}" for i in (0, 1, 2, 14))
+                if cache[key]:
+                    family = "cmsy"
             table = self._build(doc, xref, family, cache, font=name)
+            if not table and name in UNMAPPED_FONTS:
+                table = UNMAPPED_FONTS[name]
             if table:
                 # A font with a Unicode mapping is trusted except where it
                 # plainly failed; Advent's own mappings are identity maps
@@ -359,7 +379,11 @@ class PageDecoder:
             if decoded is not None:
                 table[extracted] = decoded
         if family:
-            for code in range(0, 256):
+            # TeX_CM_Maths_Symbols can have a partially correct ToUnicode
+            # table. Limit its fallback to the verified legacy positions,
+            # so correctly mapped operators such as "+" and "=" survive.
+            codes = (0, 1, 33, 188, 222, 240, 254) if font == "TeX_CM_Maths_Symbols" else range(256)
+            for code in codes:
                 ch = chr(code)
                 if ch in table or code in names:
                     continue

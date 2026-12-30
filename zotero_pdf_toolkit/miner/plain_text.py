@@ -14,6 +14,7 @@ class PageLine:
     text: str
     block: int
     table: bool = False
+    detail: dict | None = None
 
     @property
     def height(self):
@@ -24,7 +25,7 @@ class PageLine:
         return (self.bottom + self.top) / 2
 
 
-def page_lines(page):
+def page_lines(page, *, spans=False):
     """Yield the text and bounding box of each nonempty line of the text layer."""
     # A MuPDF block can contain several adjacent cells on the *same* row.
     # Keep their actual coordinates and avoid loading the scanned page image.
@@ -32,12 +33,15 @@ def page_lines(page):
         import pymupdf
 
         flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
-        data = page.get_text("dict", sort=True, flags=flags)
+        data = page.get_text("rawdict" if spans else "dict", sort=True, flags=flags)
         for i, block in enumerate(data["blocks"]):
             for line in block.get("lines", ()):
+                if spans:
+                    for span in line["spans"]:
+                        span["text"] = "".join(c["c"] for c in span["chars"])
                 text = "".join(span["text"] for span in line["spans"]).strip()
                 if text:
-                    yield PageLine(*line["bbox"], text, i)
+                    yield PageLine(*line["bbox"], text, i, detail=line if spans else None)
         return
 
     # Block-only readers do not expose individual line coordinates.
@@ -131,9 +135,10 @@ def _word_break(a, b, compounds):
     return ""
 
 
-def plain_page_text(page, page_boxes=()) -> str:
+def plain_page_text(page, page_boxes=(), *, lines=None) -> str:
     """Join wrapped words only within this page, column and text region."""
-    lines = list(page_lines(page))
+    if lines is None:
+        lines = list(page_lines(page))
     if not lines:
         return ""
     width = getattr(getattr(page, "rect", None), "width", None)

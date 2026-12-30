@@ -39,13 +39,12 @@ MAX_SCRIPT_LEN = 12
 # Longer neighbouring "words" are URLs or formula soup, not anchors.
 MAX_CONTEXT = 30
 _SCRIPT_NUMBER = re.compile(r"[0-9+\-−–]+")
-_SYMBOL_PUA = re.compile(r"[\uf020-\uf0ff]")
 
 # Adobe Symbol font encoding. A Symbol font whose text comes out as Latin
 # letters (or as private-use codes) has no Unicode mapping, and all of its
 # glyphs need translating. The letters alone prove that; for the Latin-1
-# symbols it has to be known from elsewhere in the paper, since a properly
-# mapped Symbol font can legitimately produce "·" or "×".
+# symbols the font may be recognized elsewhere in the paper. Common
+# Unicode operators and units need local evidence of raw encoding.
 SYMBOL_LETTERS = {
     "a": "α", "b": "β", "c": "χ", "d": "δ", "e": "ε", "f": "φ", "g": "γ",
     "h": "η", "i": "ι", "j": "ϕ", "k": "κ", "l": "λ", "m": "μ", "n": "ν",
@@ -84,6 +83,7 @@ class Edit:
     target: str
     after: str
     replacement: str
+    point: tuple[float, float] | None = None  # centre of the original PDF line
 
     def numeric_script(self) -> bool:
         return (self.replacement.startswith(("<sup>", "<sub>"))
@@ -127,7 +127,7 @@ class PdfHints:
 def _is_symbol_font(name: str) -> bool:
     """Adobe's Symbol font and its clones (SymbolMT, Symbol-Bold, ...), not
     other fonts that merely have "symbol" in their name (SymbolsDD)."""
-    return re.match(r"^symbol(mt|ps|itc)?([-,].*)?$", name.lower()) is not None
+    return re.fullmatch(r"(?:[a-z]{6}\+)?symbol(mt|ps|itc)?([-,].*)?", name.lower()) is not None
 
 
 def _is_raw_symbol(text: str) -> bool:
@@ -137,6 +137,7 @@ def _is_raw_symbol(text: str) -> bool:
 
 def _symbol_text(text: str, raw_font: bool = True) -> str:
     """Translate Symbol-encoded text; raw_font enables the Latin-1 symbols."""
+    raw_span = _is_raw_symbol(text)
     out = []
     for ch in text:
         code = ord(ch)
@@ -145,7 +146,11 @@ def _symbol_text(text: str, raw_font: bool = True) -> str:
             ch = chr(code - 0xF000)
         if ch in SYMBOL_LETTERS:
             ch = SYMBOL_LETTERS[ch]
-        elif pua or raw_font:
+        elif ch == "∆":  # MuPDF maps Symbol's uppercase Delta to INCREMENT.
+            ch = "Δ"
+        # Two subsets named Symbol may use different character maps.
+        # In particular, do not turn a genuine micro sign into ∝.
+        elif pua or (raw_font and (raw_span or ch not in "µ×·")):
             ch = SYMBOL_OTHERS.get(ch, ch)
         out.append(ch)
     return "".join(out)
@@ -156,7 +161,12 @@ def _body_span(spans: list[dict]) -> dict:
     body = max(spans, key=lambda s: len(s["text"].strip()) * s["size"])
     # In C₁₂H₂₂O₁₁, each pair of lowered digits outweighs its base letter.
     # A number alone should not set the baseline over larger body text.
-    if len(body["text"].strip()) <= MAX_SCRIPT_LEN and _SCRIPT_NUMBER.fullmatch(body["text"].strip()):
+    # A short alphabetic index can likewise be longer than its base (λmax).
+    word = body["text"].strip()
+    # A decimal or a list of indices can also occupy a single small span.
+    numeric = _SCRIPT_NUMBER.fullmatch(word) or re.fullmatch(r"\d+(?:[.,]\d+)+", word)
+    if word and ((len(word) <= MAX_SCRIPT_LEN and numeric)
+                 or (len(word) <= 4 and word.isalpha())):
         return max((s for s in spans if s["text"].strip()), key=lambda s: s["size"])
     return body
 
@@ -170,79 +180,139 @@ def _context(before: str, after: str) -> tuple[str, str]:
     return re.search(r"\S*$", before).group(0), re.match(r"\S*", after).group(0)
 
 
-def _line_edits(line: dict, hints: PdfHints) -> list[Edit]:
-    spans = [s for s in line["spans"] if s["text"]]
-    if not spans or line.get("dir", (1, 0))[1] != 0:  # skip rotated text
-        return []
-    # A cell can consist of a single encoded Symbol glyph. Only private
-    # codes are safe without context: a lone Latin "m" can also mean metre.
-    if len(spans) == 1 and not (
-        _is_symbol_font(spans[0]["font"]) and _SYMBOL_PUA.search(spans[0]["text"])
+def _baseline(span: dict) -> float:
+    # A leading space inserted by MuPDF may have the preceding span's
+    # baseline instead of the raised or lowered glyph's own baseline.
+    for char in span.get("chars", ()):
+        if char["c"].strip() and "origin" in char:
+            return char["origin"][1]
+    return span["origin"][1]
+
+
+def _narrow_gap(span: dict, size: float) -> bool:
+    """MuPDF can put the artificial gap before a script in the previous span."""
+    chars = span.get("chars")
+    if not chars or not chars[-1].get("synthetic") or chars[-1]["c"] != " ":
+        return False
+    box = chars[-1]["bbox"]
+    return box[2] - box[0] <= .18 * size
+
+
+def _script_tag(shift: float, left: str, raw: str, right: str) -> str | None:
+    if shift <= -SUP_SHIFT:
+        tag = "sup"
+    elif shift >= SUB_SHIFT:
+        tag = "sub"
+    else:
+        return None
+    # Subscripts need a base on the left ("Na" + "2" + "SO4"). A
+    # superscript can also lead its word ("6" + "Li").
+    if not left and (tag == "sub" or not right):
+        return None
+    if len(left) > MAX_CONTEXT or len(right) > MAX_CONTEXT:
+        return None
+    if not re.search(r"[^\d\s.,]", left + raw + right) and not (
+        tag == "sup" and left.isdigit() and raw.isdigit() and not right
     ):
-        return []
+        return None
+    return tag
+
+
+def _span_edits(line: dict, hints: PdfHints) -> dict[int, Edit]:
+    spans = line["spans"]
+    if not spans or line.get("dir", (1, 0))[1] != 0:
+        return {}
+    if len(spans) == 1 and not _is_symbol_font(spans[0]["font"]):
+        return {}
     body = _body_span(spans)
     body_size = body["size"]
     if body_size <= 0:
-        return []
-    baseline = body["origin"][1]
+        return {}
+    baseline = _baseline(body)
     texts = [s["text"] for s in spans]
 
-    edits = []
+    edits = {}
     for i, span in enumerate(spans):
         raw = span["text"].strip()
         if not raw:
             continue
+        shift = (_baseline(span) - baseline) / body_size
+        small = span["size"] <= body_size * SCRIPT_SIZE_RATIO
+        # Some publishers reduce numerals by only 10–15%. Require a
+        # pronounced shift for these, even for subscripts.
+        if (span["size"] <= .9 * body_size and abs(shift) >= .15
+                and (_SCRIPT_NUMBER.fullmatch(raw) or (len(raw) == 1 and span.get("flags", 0) & 1))):
+            small = True
+        is_symbol = _is_symbol_font(span["font"])
+        if not is_symbol and not small:
+            continue
         before = "".join(texts[:i])
         after = "".join(texts[i + 1:])
-
-        shift = (span["origin"][1] - baseline) / body_size
-        small = span["size"] <= body_size * SCRIPT_SIZE_RATIO
-        # A raised sign often uses Symbol while the raised digit beside
-        # it uses the body font. Both belong to the same exponent.
-        script_sign = small and raw in ("+", "-", "−") and (shift <= -SUP_SHIFT or shift >= SUB_SHIFT)
-        if _is_symbol_font(span["font"]) and not script_sign:
+        if small and i and _narrow_gap(spans[i - 1], body_size):
+            before = before[:-1]
+        left, right = _context(before, after)
+        value = raw
+        if is_symbol:
             if _is_raw_symbol(raw):
                 hints.raw_symbol_fonts.add(span["font"])
-            # Whether the font is unmapped may only become clear later in the
-            # paper, so the replacement is settled in collect_hints().
-            if _symbol_text(raw) != raw:
-                left, right = _context(before, after)
-                left, right = left[-MAX_CONTEXT:], right[:MAX_CONTEXT]
-                if not left and not right and len(raw) == 1:
-                    # A lone "a" could be alpha or the article; add a word of
-                    # context on each side so it is found in the right place.
-                    left = re.search(r"(?:\S+\s+)?$", before).group(0)[-25:]
-                    right = re.match(r"(?:\s+\S+)?", after).group(0)[:25]
-                edit = Edit(left, raw, right, raw)
-                hints.pending_symbols.append((edit, span["font"]))
-                edits.append(edit)
-            continue
+            # A Greek index or a sign in an exponent may use Symbol even
+            # though its base uses the body font.
+            if raw not in ("+", "-", "−"):
+                value = _symbol_text(raw, span["font"] in hints.raw_symbol_fonts)
+        if small and len(raw) <= MAX_SCRIPT_LEN:
+            tag = _script_tag(shift, left, raw, right)
+            if tag and (not is_symbol or value.isalnum() or value in ("+", "-", "−")):
+                edits[i] = Edit(left, raw, right, f"<{tag}>{value}</{tag}>")
+                hints.stats[tag] += 1
+                continue
 
-        if not small or len(raw) > MAX_SCRIPT_LEN:
-            continue
-        if shift <= -SUP_SHIFT:
-            tag = "sup"
-        elif shift >= SUB_SHIFT:
-            tag = "sub"
-        else:
-            continue
-
-        # Anchor on the word the script is attached to ("CaSO" + "4", or
-        # "Na" + "2" + "SO4"); a subscript needs a base on its left, a
-        # superscript may lead its word ("6" + "Li"). A script with a space
-        # on both sides can't be placed reliably.
-        left, right = _context(before, after)
-        if not left and (tag == "sub" or not right):
-            continue
-        if len(left) > MAX_CONTEXT or len(right) > MAX_CONTEXT:
-            continue
-        if not re.search(r"[^\d\s.,]", left + raw + right) and not (
-            tag == "sup" and left.isdigit() and raw.isdigit() and not right
-        ):
-            continue
-        edits.append(Edit(left, raw, right, f"<{tag}>{raw}</{tag}>"))
-        hints.stats[tag] += 1
+        if is_symbol and _symbol_text(raw) != raw:
+            # A mapping may only become clear later in the paper.
+            left, right = left[-MAX_CONTEXT:], right[:MAX_CONTEXT]
+            if not left and not right and len(raw) == 1:
+                # A lone "a" could be alpha or the article; add a word
+                # of context on each side where possible.
+                left = re.search(r"(?:\S+\s+)?$", before).group(0)[-25:]
+                right = re.match(r"(?:\s+\S+)?", after).group(0)[:25]
+            edit = Edit(left, raw, right, raw)
+            hints.pending_symbols.append((edit, span["font"]))
+            edits[i] = edit
     return edits
+
+
+def _line_edits(line: dict, hints: PdfHints) -> list[Edit]:
+    # Script anchors still contain the original encoding. Tag the numbers
+    # before converting e.g. g-Fe2O3 to γ-Fe₂O₃.
+    edits = _span_edits(line, hints).values()
+    return sorted(edits, key=lambda e: not e.replacement.startswith(("<sub>", "<sup>")))
+
+
+def formatted_spans(line: dict, raw_symbol_fonts: set[str]) -> list[str]:
+    """Keep the one-to-one relationship with the physical PDF spans."""
+    spans = [s if "text" in s else dict(s, text="".join(c["c"] for c in s["chars"]))
+             for s in line["spans"]]
+    hints = PdfHints(raw_symbol_fonts=set(raw_symbol_fonts))
+    edits = _span_edits(dict(line, spans=spans), hints)
+    for edit, font in hints.pending_symbols:
+        edit.replacement = _symbol_text(edit.target, font in hints.raw_symbol_fonts)
+    parts = []
+    for i, span in enumerate(spans):
+        text = span["text"]
+        if i in edits:
+            edit = edits[i]
+            if edit.replacement.startswith(("<sub>", "<sup>")):
+                if edit.before:
+                    text = text.lstrip()
+                    if parts and parts[-1].endswith(" ") and _narrow_gap(spans[i-1], _body_span(spans)["size"]):
+                        parts[-1] = parts[-1][:-1]
+            text = text.replace(edit.target, edit.replacement, 1)
+        parts.append(text)
+    return parts
+
+
+def format_line(line: dict, raw_symbol_fonts: set[str]) -> str:
+    """Render a single physical PDF line without searching other cells."""
+    return "".join(formatted_spans(line, raw_symbol_fonts))
 
 
 def _overlapped_letter(chars: list[dict], i: int) -> int | None:
@@ -359,6 +429,18 @@ def _glyph_edits(line: dict, raw_texts: list[str]) -> list[Edit]:
     return edits
 
 
+def decode_line(line: dict, hints: PdfHints, decoder: advent.PageDecoder) -> bool:
+    """Keep both spellings: the layout engine sees the original character codes."""
+    for span in line["spans"]:
+        for char in span.get("chars", ()):
+            char["_font"] = span["font"]
+        span["original"] = "".join(c["c"] for c in span.get("chars", ()))
+    changed = _fix_line_glyphs(line, hints, decoder)
+    for span in line["spans"]:
+        span["text"] = "".join(c["c"] for c in span.get("chars", ()))
+    return changed
+
+
 def collect_hints(doc, pages: list[int] | None = None) -> PdfHints:
     """Scan the PDF's spans for scripts, odd glyphs and accents."""
     import pymupdf
@@ -374,18 +456,17 @@ def collect_hints(doc, pages: list[int] | None = None) -> PdfHints:
         raw = doc[number].get_text("rawdict", flags=flags)
         for block in raw["blocks"]:
             for line in block.get("lines", []):
-                raw_texts = []
-                for span in line["spans"]:
-                    for c in span.get("chars", []):
-                        c["_font"] = span["font"]
-                    raw_texts.append("".join(c["c"] for c in span.get("chars", [])))
-                advent_changed = _fix_line_glyphs(line, hints, decoder)
-                for span in line["spans"]:
-                    span["text"] = "".join(c["c"] for c in span.get("chars", []))
-                    page_chars += len(span["text"].strip())
-                if advent_changed:
-                    glyph_edits += _glyph_edits(line, raw_texts)
-                page_edits += _line_edits(line, hints)
+                advent_changed = decode_line(line, hints, decoder)
+                raw_texts = [span["original"] for span in line["spans"]]
+                page_chars += sum(len(s["text"].strip()) for s in line["spans"])
+                glyphs = _glyph_edits(line, raw_texts) if advent_changed else []
+                edits = _line_edits(line, hints)
+                if line.get("bbox"):
+                    x0, y0, x1, y1 = line["bbox"]
+                    for edit in glyphs + edits:
+                        edit.point = ((x0 + x1) / 2, (y0 + y1) / 2)
+                glyph_edits += glyphs
+                page_edits += edits
         hints.glyph_edits[number] = glyph_edits
         hints.edits[number] = page_edits
         # A successful OCR result can be short, e.g. a single measurement.
@@ -442,13 +523,13 @@ def _edit_pattern(edit: Edit, in_tags: bool = False) -> re.Pattern:
     anchors = r"(?:[_*]|</?su[bp]>){0,4}" if numeric else _TAG_GLUE
     glue = anchors if in_tags else inner
     pattern = (
-        (r"(?<![A-Za-z0-9])" if whole[:1].isalnum() else "")
+        (r"(?<![^\W_])" if whole[:1].isalnum() else "")
         + f"({_fragment_pattern(edit.before, anchors)}(?:</su[bp]>)*)"
         + f"({glue if edit.before or in_tags else ''})"
         + f"({_fragment_pattern(edit.target, inner, raw=in_tags)})"
         + f"({glue if edit.after or in_tags else ''}(?:<su[bp]>)*"
         f"{_fragment_pattern(edit.after, anchors, raw=in_tags)})"
-        + (r"(?![A-Za-z0-9])" if whole[-1:].isalnum() else "")
+        + (r"(?![^\W_])" if whole[-1:].isalnum() else "")
     )
     if numeric:
         pattern = rf"(?<!\d[.,]){pattern}(?![.,]\d)"
@@ -477,28 +558,39 @@ def _rewrite(match: re.Match, replacement: str) -> str:
     return new
 
 
+_GREEK = re.compile(r"[\u0370-\u03ff]")
+_COMPARE_CODES = str.maketrans({**{v: k for k, v in SYMBOL_LETTERS.items()}, "∆": "D", "−": "-", "–": "-"})
+
+
+def _comparison(text):
+    # Collapse the Symbol alphabet and index variants *only* for counting.
+    # For example, a pre-rendered μm and a real mm occupy two possible sites.
+    return unicodedata.normalize("NFKC", text).translate(_COMPARE_CODES)
+
+
 def _ambiguous_edits(markdown: str, edits: list[Edit], in_tags: bool) -> set[tuple[str, ...]]:
-    """Skip signs and powers with more possible locations than PDF evidence.
+    """Skip signs, Greek letters and scripts with more possible sites than PDF evidence.
 
     Count already rendered symbols too. A hint for 10³ must not land on
     another 103 elsewhere. Flatten only a comparison copy, never the output.
     """
     counts = Counter(
         (e.before, e.target, e.after, e.replacement) for e in edits
-        if "±" in e.replacement or e.numeric_script()
+        if ("±" in e.replacement or e.replacement.startswith(("<sub>", "<sup>"))
+            or _GREEK.search(e.replacement))
     )
     if not counts:
         return set()
     flat = re.sub(r"</?su[bp]>", "", markdown)
-    numbers = unicodedata.normalize("NFKC", flat).replace("−", "-").replace("–", "-")
+    comparable = _comparison(flat)
     ambiguous = set()
     for key, count in counts.items():
         edit = Edit(*key)
-        if edit.numeric_script():
-            candidates = numbers
-            edit = Edit(*(s.replace("−", "-").replace("–", "-") for s in key))
-        else:
+        if "±" in edit.replacement:
             candidates = flat.replace("±", "+") if "+" in edit.target else flat
+        else:
+            candidates = comparable
+            edit = Edit(*(_comparison(s) for s in key[:3]), edit.replacement)
         pattern = _edit_pattern(edit, in_tags)
         if sum(1 for _ in pattern.finditer(candidates)) > count:
             ambiguous.add(key)
